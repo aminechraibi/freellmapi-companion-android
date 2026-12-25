@@ -25,9 +25,9 @@ import org.robolectric.annotation.Config
 class TermuxRegressionTest {
 
     @Test
-    fun `version metadata is bumped to 1_0_1 and code 2`() {
-        assertEquals("1.0.1", BuildConfig.VERSION_NAME)
-        assertEquals(2, BuildConfig.VERSION_CODE)
+    fun `version metadata is bumped to 1_0_2 and code 3`() {
+        assertEquals("1.0.2", BuildConfig.VERSION_NAME)
+        assertEquals(3, BuildConfig.VERSION_CODE)
         assertEquals("com.aminechraibi.freellmapicompanion", BuildConfig.APPLICATION_ID)
     }
 
@@ -123,5 +123,78 @@ class TermuxRegressionTest {
         assertTrue(script.contains("list-panes -s"))
         assertFalse(script.contains("pkill node"))
         assertFalse(script.contains("killall node"))
+    }
+
+    @Test
+    fun `startService returning null fails with ERR_DISPATCH_FAILED and cleans up pending bus`() = kotlinx.coroutines.test.runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val beforePending = TermuxResultBus.pendingCount()
+        val gateway = RealTermuxGateway(
+            context = context,
+            installedChecker = { true },
+            permissionChecker = { true },
+            serviceStarter = { false }
+        )
+
+        val result = gateway.execute(
+            executablePath = "/data/data/com.termux/files/usr/bin/sh",
+            arguments = arrayOf("-c", "echo hi"),
+            workingDirectory = "/data/data/com.termux/files/home",
+            timeoutMs = 2_000L
+        )
+
+        assertFalse(result.isSuccess)
+        assertTrue(result.hasInternalError)
+        assertEquals(RealTermuxGateway.ERR_DISPATCH_FAILED, result.rawErrorCode)
+        assertFalse(result.isBackgroundRestricted)
+        assertEquals(beforePending, TermuxResultBus.pendingCount())
+    }
+
+    @Test
+    fun `startService throwing IllegalStateException returns ERR_BACKGROUND_RESTRICTED and cleans up`() = kotlinx.coroutines.test.runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val beforePending = TermuxResultBus.pendingCount()
+        val gateway = RealTermuxGateway(
+            context = context,
+            installedChecker = { true },
+            permissionChecker = { true },
+            serviceStarter = { throw IllegalStateException("Background start not allowed") }
+        )
+
+        val result = gateway.execute(
+            executablePath = "/data/data/com.termux/files/usr/bin/sh",
+            arguments = arrayOf("-c", "echo hi"),
+            workingDirectory = "/data/data/com.termux/files/home",
+            timeoutMs = 2_000L
+        )
+
+        assertFalse(result.isSuccess)
+        assertTrue(result.isBackgroundRestricted)
+        assertEquals(RealTermuxGateway.ERR_BACKGROUND_RESTRICTED, result.rawErrorCode)
+        assertEquals(beforePending, TermuxResultBus.pendingCount())
+    }
+
+    @Test
+    fun `startService throwing SecurityException returns ERR_PERMISSION_DENIED and cleans up`() = kotlinx.coroutines.test.runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val beforePending = TermuxResultBus.pendingCount()
+        val gateway = RealTermuxGateway(
+            context = context,
+            installedChecker = { true },
+            permissionChecker = { true },
+            serviceStarter = { throw SecurityException("Permission denied") }
+        )
+
+        val result = gateway.execute(
+            executablePath = "/data/data/com.termux/files/usr/bin/sh",
+            arguments = arrayOf("-c", "echo hi"),
+            workingDirectory = "/data/data/com.termux/files/home",
+            timeoutMs = 2_000L
+        )
+
+        assertFalse(result.isSuccess)
+        assertEquals(RealTermuxGateway.ERR_PERMISSION_DENIED, result.rawErrorCode)
+        assertFalse(result.isBackgroundRestricted)
+        assertEquals(beforePending, TermuxResultBus.pendingCount())
     }
 }

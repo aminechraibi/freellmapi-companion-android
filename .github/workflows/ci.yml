@@ -27,10 +27,48 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK (API 37)
-        uses: android-actions/setup-android@v3
-        with:
-          packages: "platform-tools platforms;android-37 build-tools;36.0.0"
+      - name: Configure & verify Android SDK (API 37.0)
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::ANDROID_SDK_ROOT / ANDROID_HOME is not set on this runner."
+            exit 1
+          fi
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+
+          echo "Pre-installed platforms:"
+          ls -1 "${SDK_ROOT}/platforms" 2>/dev/null || echo "(none)"
+          echo "Pre-installed build-tools:"
+          ls -1 "${SDK_ROOT}/build-tools" 2>/dev/null || echo "(none)"
+
+          SDKMANAGER=$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n1 || true)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found under ${SDK_ROOT}/cmdline-tools."
+            exit 1
+          fi
+          echo "Using sdkmanager: ${SDKMANAGER}"
+          yes | "$SDKMANAGER" --sdk_root="${SDK_ROOT}" --licenses >/dev/null || true
+
+          MISSING=""
+          [ -d "${SDK_ROOT}/platform-tools" ] || MISSING="${MISSING} platform-tools"
+          [ -d "${SDK_ROOT}/platforms/android-37.0" ] || MISSING="${MISSING} platforms;android-37.0"
+          [ -d "${SDK_ROOT}/build-tools/37.0.0" ] || MISSING="${MISSING} build-tools;37.0.0"
+
+          if [ -n "$MISSING" ]; then
+            echo "Installing missing stable SDK packages:${MISSING}"
+            SDK_LIST=$("$SDKMANAGER" --sdk_root="${SDK_ROOT}" --channel=0 --list 2>/dev/null || true)
+            if ! printf '%s\n' "$SDK_LIST" | grep -Fq "platforms;android-37.0"; then
+              echo "Updating cmdline-tools;latest to resolve API 37.0 packages..."
+              "$SDKMANAGER" --sdk_root="${SDK_ROOT}" --channel=0 "cmdline-tools;latest"
+              SDKMANAGER=$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n1)
+              yes | "$SDKMANAGER" --sdk_root="${SDK_ROOT}" --licenses >/dev/null || true
+            fi
+            # shellcheck disable=SC2086
+            "$SDKMANAGER" --sdk_root="${SDK_ROOT}" --channel=0 $MISSING
+          else
+            echo "Reusing pre-installed platform-tools, platforms/android-37.0, and build-tools/37.0.0."
+          fi
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4

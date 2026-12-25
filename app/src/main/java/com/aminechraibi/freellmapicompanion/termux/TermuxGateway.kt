@@ -44,10 +44,16 @@ interface TermuxGateway {
     }
 }
 
-class RealTermuxGateway(private val context: Context) : TermuxGateway {
+class RealTermuxGateway @JvmOverloads constructor(
+    private val context: Context,
+    private val installedChecker: (() -> Boolean)? = null,
+    private val permissionChecker: (() -> Boolean)? = null,
+    private val serviceStarter: ((Intent) -> Boolean)? = null
+) : TermuxGateway {
     private val requestCodeCounter = AtomicInteger(1000)
 
     override fun isTermuxInstalled(): Boolean {
+        installedChecker?.let { return it() }
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 context.packageManager.getPackageInfo(
@@ -65,6 +71,7 @@ class RealTermuxGateway(private val context: Context) : TermuxGateway {
     }
 
     override fun hasRunCommandPermission(): Boolean {
+        permissionChecker?.let { return it() }
         return ContextCompat.checkSelfPermission(
             context,
             TermuxGateway.TERMUX_PERMISSION
@@ -134,7 +141,11 @@ class RealTermuxGateway(private val context: Context) : TermuxGateway {
         var completedNormally = false
         try {
             val started = try {
-                context.startService(runIntent) != null || true
+                if (serviceStarter != null) {
+                    serviceStarter.invoke(runIntent)
+                } else {
+                    context.startService(runIntent) != null
+                }
             } catch (e: SecurityException) {
                 return TermuxCommandResult(
                     rawErrorCode = ERR_PERMISSION_DENIED,
@@ -160,7 +171,7 @@ class RealTermuxGateway(private val context: Context) : TermuxGateway {
                 return TermuxCommandResult(
                     rawErrorCode = ERR_DISPATCH_FAILED,
                     hasInternalError = true,
-                    errorMessage = "Termux service could not be started."
+                    errorMessage = "Termux service could not be started (startService returned null). Ensure Termux is installed and allow-external-apps=true."
                 )
             }
 

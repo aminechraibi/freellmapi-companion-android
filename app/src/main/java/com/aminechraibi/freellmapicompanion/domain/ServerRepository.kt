@@ -23,6 +23,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicBoolean
+
+class BackgroundRestrictedException(message: String) : IllegalStateException(message)
+class StartCancelledException(message: String) : IllegalStateException(message)
 
 /**
  * Single source of truth coordinating Termux commands, HTTP health probes,
@@ -39,6 +43,15 @@ class ServerRepository(
     private val delayFn: suspend (Long) -> Unit = { delay(it) }
 ) {
     private val actionMutex = Mutex()
+    private val startCancelRequested = AtomicBoolean(false)
+
+    /**
+     * Requests cooperative cancellation of an active startup polling loop so a
+     * subsequent Stop/Restart command can acquire the mutex and run promptly.
+     */
+    fun requestCancelActiveStart() {
+        startCancelRequested.set(true)
+    }
 
     private val _snapshot = MutableStateFlow(
         ServerSnapshot(localIpAddress = localIpProvider())
@@ -91,7 +104,17 @@ class ServerRepository(
      * Checks Termux availability, permissions, tmux session status, and real HTTP responses.
      * Never reports Running solely from tmux presence.
      */
-    suspend fun refreshStatus(settings: AppSettings): ServerSnapshot {
+    suspend fun refreshStatus(settings: AppSettings, waitForActive: Boolean = false): ServerSnapshot {
+        if (waitForActive) {
+            return actionMutex.withLock {
+                _actionInFlight.value = true
+                try {
+                    performStatusCheck(settings, keepTransitionLabel = false)
+                } finally {
+                    _actionInFlight.value = false
+                }
+            }
+        }
         if (!actionMutex.tryLock()) {
             return _snapshot.value
         }
@@ -109,121 +132,152 @@ class ServerRepository(
      * dispatches Termux RUN_COMMAND, and polls HTTP endpoints until Running or timeout.
      */
     suspend fun startServer(settings: AppSettings): Result<ServerSnapshot> {
-        if (!actionMutex.tryLock()) {
-            return Result.failure(IllegalStateException("Another server action is already in progress."))
-        }
-        return try {
+        return actionMutex.withLock {
             _actionInFlight.value = true
-            val blocker = checkPreconditions(settings)
-            if (blocker != null) {
-                emitSnapshot(blocker)
-                return Result.failure(IllegalStateException(blocker.statusDetail ?: blocker.state.label))
-            }
+            startCancelRequested.set(false)
+            try {
+                val blocker = checkPreconditions(settings)
+                if (blocker != null) {
+                    emitSnapshot(blocker)
+                    return@withLock Result.failure(IllegalStateException(blocker.statusDetail ?: blocker.state.label))
+                }
 
-            val prevCheck = performStatusCheck(settings, keepTransitionLabel = false)
-            if (prevCheck.state == ServerState.RUNNING) {
-                logger?.info("start", "Server is already running; duplicate start prevented.")
-                return Result.success(prevCheck)
-            }
+                val prevCheck = performStatusCheck(settings, keepTransitionLabel = false)
+                if (prevCheck.state == ServerState.RUNNING) {
+                    logger?.info("start", "Server is already running; duplicate start prevented.")
+                    return@withLock Result.success(prevCheck)
+                }
 
-            emitSnapshot(
-                prevCheck.copy(
-                    state = ServerState.STARTING,
-                    dashboardPort = settings.dashboardPort,
-                    apiPort = settings.apiPort,
-                    networkMode = settings.networkMode,
-                    localIpAddress = localIpProvider(),
-                    statusDetail = "Launching FreeLLMAPI in tmux (${settings.tmuxSessionName})…",
-                    correctiveAction = null
+                if (startCancelRequested.get()) {
+                    return@withLock Result.failure(StartCancelledException("Start cancelled before launch because a newer command was requested."))
+                }
+
+                emitSnapshot(
+                    prevCheck.copy(
+                        state = ServerState.STARTING,
+                        dashboardPort = settings.dashboardPort,
+                        apiPort = settings.apiPort,
+                        networkMode = settings.networkMode,
+                        localIpAddress = localIpProvider(),
+                        statusDetail = "Launching FreeLLMAPI in tmux (${settings.tmuxSessionName})…",
+                        correctiveAction = null,
+                        backgroundRestricted = false
+                    )
                 )
-            )
 
-            val script = TermuxScripts.buildStartScript(settings, settings.networkMode)
-                .getOrElse { err ->
-                    val failed = failSnapshot(settings, ServerState.ERROR, err.message ?: "Invalid configuration", CorrectiveAction.OPEN_SETUP_WIZARD)
+                val script = TermuxScripts.buildStartScript(settings, settings.networkMode)
+                    .getOrElse { err ->
+                        val failed = failSnapshot(settings, ServerState.ERROR, err.message ?: "Invalid configuration", CorrectiveAction.OPEN_SETUP_WIZARD)
+                        emitSnapshot(failed)
+                        logger?.error("start", err.message ?: "Validation failed")
+                        return@withLock Result.failure(err)
+                    }
+
+                val execResult = runShell(script, settings, timeoutMs = 15_000L)
+                if (!execResult.isSuccess) {
+                    val msg = when {
+                        execResult.stdout.contains("ERR_NO_TMUX") -> "tmux is not installed in Termux."
+                        execResult.stdout.contains("ERR_NO_DIR") -> "FreeLLMAPI directory (${settings.installDir}) not found."
+                        execResult.stdout.contains("ERR_NO_PKG") -> "package.json not found in ${settings.installDir}."
+                        execResult.stdout.contains("ERR_START_FAILED") -> "tmux session exited immediately after start. Check logs."
+                        else -> execResult.combinedError ?: "Failed to start FreeLLMAPI."
+                    }
+                    val newState = when {
+                        execResult.stdout.contains("ERR_NO_DIR") || execResult.stdout.contains("ERR_NO_PKG") -> ServerState.NOT_INSTALLED
+                        else -> ServerState.ERROR
+                    }
+                    val action = when {
+                        execResult.isBackgroundRestricted -> CorrectiveAction.OPEN_TERMUX
+                        newState == ServerState.NOT_INSTALLED -> CorrectiveAction.OPEN_SETUP_WIZARD
+                        else -> CorrectiveAction.VIEW_LOGS
+                    }
+                    val failed = failSnapshot(
+                        settings = settings,
+                        state = newState,
+                        detail = msg,
+                        action = action,
+                        backgroundRestricted = execResult.isBackgroundRestricted
+                    )
                     emitSnapshot(failed)
-                    logger?.error("start", err.message ?: "Validation failed")
-                    return Result.failure(err)
+                    logger?.error("start", msg, execResult.exitCode)
+                    val failure = if (execResult.isBackgroundRestricted) {
+                        BackgroundRestrictedException(msg)
+                    } else {
+                        IllegalStateException(msg)
+                    }
+                    return@withLock Result.failure(failure)
                 }
 
-            val execResult = runShell(script, settings, timeoutMs = 15_000L)
-            if (!execResult.isSuccess) {
-                val msg = when {
-                    execResult.stdout.contains("ERR_NO_TMUX") -> "tmux is not installed in Termux."
-                    execResult.stdout.contains("ERR_NO_DIR") -> "FreeLLMAPI directory (${settings.installDir}) not found."
-                    execResult.stdout.contains("ERR_NO_PKG") -> "package.json not found in ${settings.installDir}."
-                    execResult.stdout.contains("ERR_START_FAILED") -> "tmux session exited immediately after start. Check logs."
-                    else -> execResult.combinedError ?: "Failed to start FreeLLMAPI."
+                logger?.info("start", "Start command dispatched (${execResult.stdout.trim()}). Verifying HTTP endpoints…")
+
+                // Poll actual dashboard & API endpoints until Running, cancelled by Stop, or timeout
+                val deadlineMs = clock() + (settings.startupTimeoutSeconds.coerceIn(10, 120) * 1000L)
+                var latest = _snapshot.value
+                while (clock() < deadlineMs) {
+                    if (startCancelRequested.get()) {
+                        logger?.info("start", "Startup polling interrupted because Stop/Restart was requested.")
+                        return@withLock Result.failure(StartCancelledException("Start cancelled because Stop/Restart was requested."))
+                    }
+                    delayFn(1500L)
+                    if (startCancelRequested.get()) {
+                        logger?.info("start", "Startup polling interrupted because Stop/Restart was requested.")
+                        return@withLock Result.failure(StartCancelledException("Start cancelled because Stop/Restart was requested."))
+                    }
+                    latest = performStatusCheck(settings, keepTransitionLabel = true)
+                    if (latest.backgroundRestricted) {
+                        val msg = latest.statusDetail ?: "Android blocked starting Termux in the background."
+                        return@withLock Result.failure(BackgroundRestrictedException(msg))
+                    }
+                    if (latest.state == ServerState.RUNNING) {
+                        logger?.info("start", "Server verified online on dashboard:${settings.dashboardPort} and api:${settings.apiPort}.")
+                        return@withLock Result.success(latest)
+                    }
+                    if (latest.tmuxSessionAlive == false && !latest.dashboardHealth.isReachable && !latest.apiHealth.isReachable) {
+                        val msg = "Server process exited during startup. Open logs for details."
+                        val errSnap = failSnapshot(settings, ServerState.ERROR, msg, CorrectiveAction.VIEW_LOGS)
+                        emitSnapshot(errSnap)
+                        logger?.error("start", msg)
+                        return@withLock Result.failure(IllegalStateException(msg))
+                    }
                 }
-                val newState = when {
-                    execResult.stdout.contains("ERR_NO_DIR") || execResult.stdout.contains("ERR_NO_PKG") -> ServerState.NOT_INSTALLED
-                    else -> ServerState.ERROR
+
+                // Timeout reached: report actual observed state, never fabricate Running
+                val finalSnap = if (latest.dashboardHealth.isReachable || latest.apiHealth.isReachable) {
+                    latest.copy(
+                        state = ServerState.PARTIALLY_AVAILABLE,
+                        statusDetail = "Startup timeout reached; only one endpoint responded.",
+                        correctiveAction = CorrectiveAction.VIEW_LOGS
+                    )
+                } else {
+                    latest.copy(
+                        state = ServerState.ERROR,
+                        statusDetail = "Server did not respond within ${settings.startupTimeoutSeconds}s. Check tmux logs.",
+                        correctiveAction = CorrectiveAction.VIEW_LOGS
+                    )
                 }
-                val action = if (newState == ServerState.NOT_INSTALLED) CorrectiveAction.OPEN_SETUP_WIZARD else CorrectiveAction.VIEW_LOGS
-                val failed = failSnapshot(settings, newState, msg, action)
-                emitSnapshot(failed)
-                logger?.error("start", msg, execResult.exitCode)
-                return Result.failure(IllegalStateException(msg))
+                emitSnapshot(finalSnap)
+                logger?.warn("start", finalSnap.statusDetail ?: "Startup timed out")
+                Result.failure(IllegalStateException(finalSnap.statusDetail ?: "Startup timed out"))
+            } finally {
+                startCancelRequested.set(false)
+                _actionInFlight.value = false
             }
-
-            logger?.info("start", "Start command dispatched (${execResult.stdout.trim()}). Verifying HTTP endpoints…")
-
-            // Poll actual dashboard & API endpoints until Running or bounded startup timeout
-            val deadlineMs = clock() + (settings.startupTimeoutSeconds.coerceIn(10, 120) * 1000L)
-            var latest = _snapshot.value
-            while (clock() < deadlineMs) {
-                delayFn(1500L)
-                latest = performStatusCheck(settings, keepTransitionLabel = true)
-                if (latest.state == ServerState.RUNNING) {
-                    logger?.info("start", "Server verified online on dashboard:${settings.dashboardPort} and api:${settings.apiPort}.")
-                    return Result.success(latest)
-                }
-                if (latest.tmuxSessionAlive == false && !latest.dashboardHealth.isReachable && !latest.apiHealth.isReachable) {
-                    val msg = "Server process exited during startup. Open logs for details."
-                    val errSnap = failSnapshot(settings, ServerState.ERROR, msg, CorrectiveAction.VIEW_LOGS)
-                    emitSnapshot(errSnap)
-                    logger?.error("start", msg)
-                    return Result.failure(IllegalStateException(msg))
-                }
-            }
-
-            // Timeout reached: report actual observed state, never fabricate Running
-            val finalSnap = if (latest.dashboardHealth.isReachable || latest.apiHealth.isReachable) {
-                latest.copy(
-                    state = ServerState.PARTIALLY_AVAILABLE,
-                    statusDetail = "Startup timeout reached; only one endpoint responded.",
-                    correctiveAction = CorrectiveAction.VIEW_LOGS
-                )
-            } else {
-                latest.copy(
-                    state = ServerState.ERROR,
-                    statusDetail = "Server did not respond within ${settings.startupTimeoutSeconds}s. Check tmux logs.",
-                    correctiveAction = CorrectiveAction.VIEW_LOGS
-                )
-            }
-            emitSnapshot(finalSnap)
-            logger?.warn("start", finalSnap.statusDetail ?: "Startup timed out")
-            Result.failure(IllegalStateException(finalSnap.statusDetail ?: "Startup timed out"))
-        } finally {
-            _actionInFlight.value = false
-            actionMutex.unlock()
         }
     }
 
     /**
-     * Graceful Stop: attempts Ctrl-C inside the managed tmux session, waits,
-     * and cleans up only child processes belonging to that tmux pane.
+     * Graceful Stop: interrupts any in-flight startup polling loop, then waits for
+     * exclusive access and cleans up only child processes belonging to the managed tmux pane.
      */
     suspend fun stopServer(settings: AppSettings): Result<ServerSnapshot> {
-        if (!actionMutex.tryLock()) {
-            return Result.failure(IllegalStateException("Another server action is already in progress."))
-        }
-        return try {
+        requestCancelActiveStart()
+        return actionMutex.withLock {
             _actionInFlight.value = true
-            performStopInternal(settings)
-        } finally {
-            _actionInFlight.value = false
-            actionMutex.unlock()
+            try {
+                performStopInternal(settings)
+            } finally {
+                _actionInFlight.value = false
+            }
         }
     }
 
@@ -232,8 +286,11 @@ class ServerRepository(
      * preventing stale widget toggles from issuing the wrong action.
      */
     suspend fun toggleServer(settings: AppSettings): Result<ServerSnapshot> {
-        val fresh = refreshStatus(settings)
+        val fresh = refreshStatus(settings, waitForActive = true)
         return when {
+            fresh.backgroundRestricted -> Result.failure(
+                BackgroundRestrictedException(fresh.statusDetail ?: "Android blocked starting Termux in the background.")
+            )
             fresh.state.isOnlineOrPartial -> stopServer(settings)
             fresh.state.isSetupBlocker -> Result.failure(
                 IllegalStateException(fresh.statusDetail ?: fresh.state.label)
@@ -246,72 +303,93 @@ class ServerRepository(
      * Restart: waits until graceful shutdown completes before starting again.
      */
     suspend fun restartServer(settings: AppSettings): Result<ServerSnapshot> {
-        if (!actionMutex.tryLock()) {
-            return Result.failure(IllegalStateException("Another server action is already in progress."))
-        }
-        return try {
+        requestCancelActiveStart()
+        return actionMutex.withLock {
             _actionInFlight.value = true
-            logger?.info("restart", "Restart requested: stopping server first…")
-            val stopRes = performStopInternal(settings)
-            if (stopRes.isFailure) {
-                return stopRes
-            }
-            delayFn(500L)
-            val blocker = checkPreconditions(settings)
-            if (blocker != null) {
-                emitSnapshot(blocker)
-                return Result.failure(IllegalStateException(blocker.statusDetail ?: blocker.state.label))
-            }
+            startCancelRequested.set(false)
+            try {
+                logger?.info("restart", "Restart requested: stopping server first…")
+                val stopRes = performStopInternal(settings)
+                if (stopRes.isFailure) {
+                    return@withLock stopRes
+                }
+                delayFn(500L)
+                val blocker = checkPreconditions(settings)
+                if (blocker != null) {
+                    emitSnapshot(blocker)
+                    return@withLock Result.failure(IllegalStateException(blocker.statusDetail ?: blocker.state.label))
+                }
 
-            emitSnapshot(
-                _snapshot.value.copy(
-                    state = ServerState.STARTING,
-                    statusDetail = "Restarting FreeLLMAPI…",
-                    correctiveAction = null
+                emitSnapshot(
+                    _snapshot.value.copy(
+                        state = ServerState.STARTING,
+                        statusDetail = "Restarting FreeLLMAPI…",
+                        correctiveAction = null,
+                        backgroundRestricted = false
+                    )
                 )
-            )
-            val startScript = TermuxScripts.buildStartScript(settings, settings.networkMode)
-                .getOrElse { return Result.failure(it) }
-            val startExec = runShell(startScript, settings, timeoutMs = 15_000L)
-            if (!startExec.isSuccess) {
-                val msg = startExec.combinedError ?: "Failed to start server after shutdown."
-                val failed = failSnapshot(settings, ServerState.ERROR, msg, CorrectiveAction.VIEW_LOGS)
-                emitSnapshot(failed)
-                logger?.error("restart", msg, startExec.exitCode)
-                return Result.failure(IllegalStateException(msg))
-            }
+                val startScript = TermuxScripts.buildStartScript(settings, settings.networkMode)
+                    .getOrElse { return@withLock Result.failure(it) }
+                val startExec = runShell(startScript, settings, timeoutMs = 15_000L)
+                if (!startExec.isSuccess) {
+                    val msg = startExec.combinedError ?: "Failed to start server after shutdown."
+                    val action = if (startExec.isBackgroundRestricted) CorrectiveAction.OPEN_TERMUX else CorrectiveAction.VIEW_LOGS
+                    val failed = failSnapshot(
+                        settings = settings,
+                        state = ServerState.ERROR,
+                        detail = msg,
+                        action = action,
+                        backgroundRestricted = startExec.isBackgroundRestricted
+                    )
+                    emitSnapshot(failed)
+                    logger?.error("restart", msg, startExec.exitCode)
+                    val failure = if (startExec.isBackgroundRestricted) {
+                        BackgroundRestrictedException(msg)
+                    } else {
+                        IllegalStateException(msg)
+                    }
+                    return@withLock Result.failure(failure)
+                }
 
-            val deadlineMs = clock() + (settings.startupTimeoutSeconds.coerceIn(10, 120) * 1000L)
-            var latest = _snapshot.value
-            while (clock() < deadlineMs) {
-                delayFn(1500L)
-                latest = performStatusCheck(settings, keepTransitionLabel = true)
-                if (latest.state == ServerState.RUNNING) {
-                    logger?.info("restart", "Server restarted and verified online.")
-                    return Result.success(latest)
+                val deadlineMs = clock() + (settings.startupTimeoutSeconds.coerceIn(10, 120) * 1000L)
+                var latest = _snapshot.value
+                while (clock() < deadlineMs) {
+                    if (startCancelRequested.get()) {
+                        return@withLock Result.failure(StartCancelledException("Restart polling cancelled by a newer command."))
+                    }
+                    delayFn(1500L)
+                    latest = performStatusCheck(settings, keepTransitionLabel = true)
+                    if (latest.backgroundRestricted) {
+                        val msg = latest.statusDetail ?: "Android blocked starting Termux in the background."
+                        return@withLock Result.failure(BackgroundRestrictedException(msg))
+                    }
+                    if (latest.state == ServerState.RUNNING) {
+                        logger?.info("restart", "Server restarted and verified online.")
+                        return@withLock Result.success(latest)
+                    }
+                    if (latest.tmuxSessionAlive == false && !latest.dashboardHealth.isReachable && !latest.apiHealth.isReachable) {
+                        val msg = "Server process exited during restart. Open logs for details."
+                        val errSnap = failSnapshot(settings, ServerState.ERROR, msg, CorrectiveAction.VIEW_LOGS)
+                        emitSnapshot(errSnap)
+                        logger?.error("restart", msg)
+                        return@withLock Result.failure(IllegalStateException(msg))
+                    }
                 }
-                if (latest.tmuxSessionAlive == false && !latest.dashboardHealth.isReachable && !latest.apiHealth.isReachable) {
-                    val msg = "Server process exited during restart. Open logs for details."
-                    val errSnap = failSnapshot(settings, ServerState.ERROR, msg, CorrectiveAction.VIEW_LOGS)
-                    emitSnapshot(errSnap)
-                    logger?.error("restart", msg)
-                    return Result.failure(IllegalStateException(msg))
-                }
+                val timedOut = latest.copy(
+                    state = if (latest.dashboardHealth.isReachable || latest.apiHealth.isReachable) {
+                        ServerState.PARTIALLY_AVAILABLE
+                    } else {
+                        ServerState.ERROR
+                    },
+                    statusDetail = "Restart timed out waiting for dashboard and API.",
+                    correctiveAction = CorrectiveAction.VIEW_LOGS
+                )
+                emitSnapshot(timedOut)
+                Result.failure(IllegalStateException(timedOut.statusDetail))
+            } finally {
+                startCancelRequested.set(false)
+                _actionInFlight.value = false
             }
-            val timedOut = latest.copy(
-                state = if (latest.dashboardHealth.isReachable || latest.apiHealth.isReachable) {
-                    ServerState.PARTIALLY_AVAILABLE
-                } else {
-                    ServerState.ERROR
-                },
-                statusDetail = "Restart timed out waiting for dashboard and API.",
-                correctiveAction = CorrectiveAction.VIEW_LOGS
-            )
-            emitSnapshot(timedOut)
-            Result.failure(IllegalStateException(timedOut.statusDetail))
-        } finally {
-            _actionInFlight.value = false
-            actionMutex.unlock()
         }
     }
 
@@ -666,10 +744,22 @@ class ServerRepository(
         val execResult = runShell(script, settings, timeoutMs = 15_000L)
         if (!execResult.isSuccess) {
             val msg = execResult.combinedError ?: "Failed to stop FreeLLMAPI."
-            val failed = failSnapshot(settings, ServerState.ERROR, msg, CorrectiveAction.VIEW_LOGS)
+            val action = if (execResult.isBackgroundRestricted) CorrectiveAction.OPEN_TERMUX else CorrectiveAction.VIEW_LOGS
+            val failed = failSnapshot(
+                settings = settings,
+                state = ServerState.ERROR,
+                detail = msg,
+                action = action,
+                backgroundRestricted = execResult.isBackgroundRestricted
+            )
             emitSnapshot(failed)
             logger?.error("stop", msg, execResult.exitCode)
-            return Result.failure(IllegalStateException(msg))
+            val failure = if (execResult.isBackgroundRestricted) {
+                BackgroundRestrictedException(msg)
+            } else {
+                IllegalStateException(msg)
+            }
+            return Result.failure(failure)
         }
 
         delayFn(300L)
@@ -739,6 +829,7 @@ class ServerRepository(
         var version: String? = _snapshot.value.installedVersion
         var commit: String? = _snapshot.value.installedCommit
         var termuxError: String? = null
+        var backgroundRestricted = false
 
         if (termuxInstalled && hasPerm) {
             val probeScript = TermuxScripts.buildStatusProbeScript(settings).getOrNull()
@@ -756,6 +847,7 @@ class ServerRepository(
                     kv["GIT_COMMIT"]?.takeIf { it.isNotBlank() }?.let { commit = it }
                 } else {
                     termuxError = res.combinedError
+                    backgroundRestricted = res.isBackgroundRestricted
                 }
             }
         }
@@ -820,7 +912,8 @@ class ServerRepository(
             lastCheckedEpochMs = now,
             lastSuccessfulCheckEpochMs = if (termuxError == null) now else _snapshot.value.lastSuccessfulCheckEpochMs,
             statusDetail = detail,
-            correctiveAction = if (bindingWarning != null && corrective == null) CorrectiveAction.OPEN_TERMUX else corrective
+            correctiveAction = if (bindingWarning != null && corrective == null) CorrectiveAction.OPEN_TERMUX else corrective,
+            backgroundRestricted = backgroundRestricted
         )
         emitSnapshot(next)
         return next
@@ -850,7 +943,8 @@ class ServerRepository(
         settings: AppSettings,
         state: ServerState,
         detail: String,
-        action: CorrectiveAction?
+        action: CorrectiveAction?,
+        backgroundRestricted: Boolean = false
     ): ServerSnapshot {
         return _snapshot.value.copy(
             state = state,
@@ -860,7 +954,8 @@ class ServerRepository(
             localIpAddress = localIpProvider(),
             lastCheckedEpochMs = clock(),
             statusDetail = detail,
-            correctiveAction = action
+            correctiveAction = action,
+            backgroundRestricted = backgroundRestricted
         )
     }
 

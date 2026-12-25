@@ -122,6 +122,10 @@ private fun dashboardLaunchAction(url: String): androidx.glance.action.Action {
     return actionStartIntentActivity(intent)
 }
 
+private fun retryInAppAction(context: Context, command: String): androidx.glance.action.Action {
+    return actionStartIntentActivity(WidgetFallbackNotifier.buildRetryActivityIntent(context, command))
+}
+
 @Composable
 private fun WidgetActionPill(
     label: String,
@@ -159,6 +163,7 @@ class CompactWidget : GlanceAppWidget() {
         provideContent {
             val snapshot = store.readSnapshot()
             val config = store.readConfig()
+            val fallbackCmd = store.readBackgroundFallbackCommand()
             val palette = resolveWidgetPalette(context, config)
             val compact = config.density == WidgetDensity.COMPACT
             val pad = if (compact) 8.dp else 12.dp
@@ -174,7 +179,13 @@ class CompactWidget : GlanceAppWidget() {
                 Row(
                     modifier = GlanceModifier
                         .defaultWeight()
-                        .clickable(actionRunCallback<RefreshStatusWidgetAction>()),
+                        .clickable(
+                            if (fallbackCmd != null) {
+                                retryInAppAction(context, fallbackCmd)
+                            } else {
+                                actionRunCallback<RefreshStatusWidgetAction>()
+                            }
+                        ),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
@@ -196,9 +207,13 @@ class CompactWidget : GlanceAppWidget() {
                         )
                         if (config.showLabels) {
                             Text(
-                                text = snapshot.state.label,
+                                text = if (fallbackCmd != null) {
+                                    "Tap to retry ${WidgetFallbackNotifier.commandLabel(fallbackCmd)}"
+                                } else {
+                                    snapshot.state.label
+                                },
                                 style = TextStyle(
-                                    color = ColorProvider(palette.textSecondary),
+                                    color = ColorProvider(if (fallbackCmd != null) Color(0xFFF59E0B) else palette.textSecondary),
                                     fontSize = 10.sp
                                 ),
                                 maxLines = 1
@@ -209,11 +224,27 @@ class CompactWidget : GlanceAppWidget() {
                 Spacer(GlanceModifier.width(6.dp))
                 val isActive = snapshot.state.isOnlineOrPartial
                 WidgetActionPill(
-                    label = if (isActive) "Stop" else "Start",
-                    backgroundColor = if (isActive) Color(0xFFEF4444).copy(alpha = 0.18f) else palette.accent,
-                    textColor = if (isActive) Color(0xFFEF4444) else palette.onAccent,
+                    label = if (fallbackCmd != null) "Open" else if (isActive) "Stop" else "Start",
+                    backgroundColor = if (fallbackCmd != null) {
+                        Color(0xFFF59E0B).copy(alpha = 0.2f)
+                    } else if (isActive) {
+                        Color(0xFFEF4444).copy(alpha = 0.18f)
+                    } else {
+                        palette.accent
+                    },
+                    textColor = if (fallbackCmd != null) {
+                        Color(0xFFF59E0B)
+                    } else if (isActive) {
+                        Color(0xFFEF4444)
+                    } else {
+                        palette.onAccent
+                    },
                     compact = true,
-                    onClick = actionRunCallback<ToggleServerWidgetAction>()
+                    onClick = if (fallbackCmd != null) {
+                        retryInAppAction(context, fallbackCmd)
+                    } else {
+                        actionRunCallback<ToggleServerWidgetAction>()
+                    }
                 )
             }
         }
@@ -228,6 +259,7 @@ class StandardWidget : GlanceAppWidget() {
         provideContent {
             val snapshot = store.readSnapshot()
             val config = store.readConfig()
+            val fallbackCmd = store.readBackgroundFallbackCommand()
             val palette = resolveWidgetPalette(context, config)
             val compact = config.density == WidgetDensity.COMPACT
             val pad = if (compact) 10.dp else 14.dp
@@ -344,7 +376,21 @@ class StandardWidget : GlanceAppWidget() {
                     )
                 }
 
-                if (config.showLastChecked) {
+                if (fallbackCmd != null) {
+                    Spacer(GlanceModifier.height(6.dp))
+                    Text(
+                        text = "Blocked in background · Tap to retry ${WidgetFallbackNotifier.commandLabel(fallbackCmd)}",
+                        style = TextStyle(
+                            color = ColorProvider(Color(0xFFF59E0B)),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        maxLines = 1,
+                        modifier = GlanceModifier
+                            .fillMaxWidth()
+                            .clickable(retryInAppAction(context, fallbackCmd))
+                    )
+                } else if (config.showLastChecked) {
                     Spacer(GlanceModifier.height(6.dp))
                     Text(
                         text = "Checked ${formatShortTime(snapshot.lastCheckedEpochMs)}",
@@ -368,6 +414,7 @@ class ExtendedWidget : GlanceAppWidget() {
         provideContent {
             val snapshot = store.readSnapshot()
             val config = store.readConfig()
+            val fallbackCmd = store.readBackgroundFallbackCommand()
             val palette = resolveWidgetPalette(context, config)
             val compact = config.density == WidgetDensity.COMPACT
             val pad = if (compact) 12.dp else 16.dp
@@ -533,7 +580,21 @@ class ExtendedWidget : GlanceAppWidget() {
                     )
                 }
 
-                if (config.showLastChecked) {
+                if (fallbackCmd != null) {
+                    Spacer(GlanceModifier.height(6.dp))
+                    Text(
+                        text = "Blocked in background · Tap to open & retry ${WidgetFallbackNotifier.commandLabel(fallbackCmd)}",
+                        style = TextStyle(
+                            color = ColorProvider(Color(0xFFF59E0B)),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        maxLines = 1,
+                        modifier = GlanceModifier
+                            .fillMaxWidth()
+                            .clickable(retryInAppAction(context, fallbackCmd))
+                    )
+                } else if (config.showLastChecked) {
                     Spacer(GlanceModifier.height(6.dp))
                     Row(modifier = GlanceModifier.fillMaxWidth()) {
                         Text(

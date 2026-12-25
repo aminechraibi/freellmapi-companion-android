@@ -1,8 +1,11 @@
 package com.aminechraibi.freellmapicompanion.ui
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -44,6 +47,7 @@ import com.aminechraibi.freellmapicompanion.ui.screens.OverviewScreen
 import com.aminechraibi.freellmapicompanion.ui.screens.SettingsScreen
 import com.aminechraibi.freellmapicompanion.ui.screens.SetupWizardScreen
 import com.aminechraibi.freellmapicompanion.ui.screens.WidgetsScreen
+import com.aminechraibi.freellmapicompanion.widget.WidgetFallbackNotifier
 
 private enum class AppTab(
     val label: String,
@@ -77,6 +81,17 @@ fun FreeLLMApp(viewModel: MainViewModel) {
     var currentTab by rememberSaveable { mutableStateOf(AppTab.OVERVIEW) }
     var overlay by rememberSaveable { mutableStateOf(OverlayScreen.NONE) }
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val context = LocalContext.current
+    var fallbackAlertsEnabled by remember {
+        mutableStateOf(WidgetFallbackNotifier.canPostNotifications(context))
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        fallbackAlertsEnabled = WidgetFallbackNotifier.canPostNotifications(context)
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -233,7 +248,15 @@ fun FreeLLMApp(viewModel: MainViewModel) {
                                     viewModel.runSetupChecks()
                                 },
                                 onOpenBatterySettings = viewModel::openAppBatterySettings,
-                                onOpenUrl = { viewModel.openExternalUrl(it) }
+                                onOpenUrl = { viewModel.openExternalUrl(it) },
+                                fallbackAlertsEnabled = fallbackAlertsEnabled,
+                                onRequestNotificationPermission = {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    } else {
+                                        viewModel.openAppBatterySettings()
+                                    }
+                                }
                             )
                         }
                     }

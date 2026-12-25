@@ -57,6 +57,7 @@ An open-source, minimalist native Android app that manages an existing [FreeLLMA
 | `INTERNET` | Local/LAN HTTP health checks and user-requested upstream update checks |
 | `ACCESS_NETWORK_STATE` | Detecting active Wi-Fi/Ethernet IPv4 address changes |
 | `com.termux.permission.RUN_COMMAND` | Controlling FreeLLMAPI through Termux's official service |
+| `POST_NOTIFICATIONS` *(optional, Android 13+)* | Alerting you with a one-tap retry notification when Android blocks a background widget action |
 
 Zero storage, location, overlay, notification listener, or `QUERY_ALL_PACKAGES` permissions are requested.
 
@@ -67,7 +68,7 @@ Enabling LAN mode runs your configured LAN startup command (default `npm run dev
 ## Troubleshooting
 
 - **Permission Required / Timeout:** Confirm `allow-external-apps=true` in `~/.termux/termux.properties`, run `termux-reload-settings`, and grant the `RUN_COMMAND` permission in Android App Info.
-- **Background widget restrictions (Android 12–17 / Samsung One UI):** Widget actions are executed via WorkManager (`WidgetCommandWorker`) outside the BroadcastReceiver window. If Android blocks starting Termux from the background, set both **Termux** and **FreeLLMAPI Companion** to **Unrestricted** battery usage, or open the app to run the action in the foreground.
+- **Background widget restrictions (Android 12–17 / Samsung One UI):** Widget actions are queued and serialized via `WidgetCommandQueue` and executed in WorkManager (`WidgetCommandWorker`) outside the BroadcastReceiver window. If Android blocks starting Termux from the background, widgets display a **Tap to retry** prompt and (if notifications are enabled) an actionable alert opens the app to run the command in the foreground. Set both **Termux** and **FreeLLMAPI Companion** to **Unrestricted** battery usage to prevent blocks.
 - **Local mode warning about LAN exposure:** The app actively checks whether the API is reachable on your Wi-Fi IPv4 address even when **Local only** is selected. Verify your backend startup script binds to `localhost` when you do not want LAN access.
 - **Widgets not pinning automatically:** Long-press your home screen → **Widgets** → **FreeLLMAPI Companion**.
 
@@ -80,7 +81,7 @@ Enabling LAN mode runs your configured LAN startup command (default `npm run dev
 
 ## Automated Releases
 
-See `.github/workflows/release.yml`. Releases validate monotonically increasing `versionCode`, run tests & lint, build with R8 shrinking, verify signatures using `apksigner`, attach SHA-256 checksums, and safely retry incomplete/draft releases without duplicating tags. Add these repository secrets:
+See `.github/workflows/release.yml`. Releases validate monotonically increasing `versionCode`, run tests & lint, build with R8 shrinking, verify signatures using `apksigner`, attach SHA-256 checksums, enforce tag-to-commit consistency, and safely retry incomplete/draft releases missing either the `.apk` or `.apk.sha256` asset without duplicating tags. Add these repository secrets:
 - `ANDROID_KEYSTORE_BASE64`
 - `ANDROID_KEYSTORE_PASSWORD`
 - `ANDROID_KEY_ALIAS`

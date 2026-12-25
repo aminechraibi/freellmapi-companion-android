@@ -34,6 +34,7 @@ class WidgetStateStore(private val prefs: SharedPreferences) {
             .putString(K_UPTIME, snapshot.uptimeText ?: "")
             .putLong(K_LAST_CHECK, snapshot.lastCheckedEpochMs ?: 0L)
             .putString(K_DETAIL, snapshot.statusDetail ?: "")
+            .putBoolean(K_BG_RESTRICTED, snapshot.backgroundRestricted)
             .apply()
     }
 
@@ -54,8 +55,33 @@ class WidgetStateStore(private val prefs: SharedPreferences) {
             isLanBound = prefs.getBoolean(K_LAN_BOUND, false),
             uptimeText = prefs.getString(K_UPTIME, "")?.takeIf { it.isNotBlank() },
             lastCheckedEpochMs = lastCheck,
-            statusDetail = prefs.getString(K_DETAIL, "")?.takeIf { it.isNotBlank() }
+            statusDetail = prefs.getString(K_DETAIL, "")?.takeIf { it.isNotBlank() },
+            backgroundRestricted = prefs.getBoolean(K_BG_RESTRICTED, false)
         )
+    }
+
+    fun saveBackgroundFallback(command: String, message: String) {
+        prefs.edit()
+            .putString(K_FALLBACK_CMD, command)
+            .putString(K_FALLBACK_MSG, message)
+            .putBoolean(K_BG_RESTRICTED, true)
+            .apply()
+    }
+
+    fun readBackgroundFallbackCommand(): String? {
+        return prefs.getString(K_FALLBACK_CMD, null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun readBackgroundFallbackMessage(): String? {
+        return prefs.getString(K_FALLBACK_MSG, null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun clearBackgroundFallback() {
+        prefs.edit()
+            .remove(K_FALLBACK_CMD)
+            .remove(K_FALLBACK_MSG)
+            .putBoolean(K_BG_RESTRICTED, false)
+            .apply()
     }
 
     fun saveConfig(config: WidgetConfig) {
@@ -108,6 +134,9 @@ class WidgetStateStore(private val prefs: SharedPreferences) {
         private const val K_UPTIME = "uptime"
         private const val K_LAST_CHECK = "last_check"
         private const val K_DETAIL = "detail"
+        private const val K_BG_RESTRICTED = "bg_restricted"
+        private const val K_FALLBACK_CMD = "fallback_cmd"
+        private const val K_FALLBACK_MSG = "fallback_msg"
 
         private const val W_THEME = "w_theme"
         private const val W_DYNAMIC = "w_dynamic"

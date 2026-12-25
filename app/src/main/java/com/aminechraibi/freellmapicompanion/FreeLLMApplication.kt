@@ -8,6 +8,7 @@ import com.aminechraibi.freellmapicompanion.domain.ServerRepository
 import com.aminechraibi.freellmapicompanion.network.LocalHttpGatewayClient
 import com.aminechraibi.freellmapicompanion.network.NetworkMonitor
 import com.aminechraibi.freellmapicompanion.termux.RealTermuxGateway
+import com.aminechraibi.freellmapicompanion.widget.WidgetCommandQueue
 import com.aminechraibi.freellmapicompanion.widget.WidgetStateStore
 import com.aminechraibi.freellmapicompanion.widget.WidgetUpdateHelper
 
@@ -18,6 +19,9 @@ class AppContainer(private val context: Context) {
     val termuxGateway = RealTermuxGateway(context)
     val httpClient = LocalHttpGatewayClient()
     val widgetStateStore = WidgetStateStore(context)
+    val widgetCommandQueue = WidgetCommandQueue(
+        context.getSharedPreferences("freellmapi_widget_command_queue", Context.MODE_PRIVATE)
+    )
 
     val serverRepository = ServerRepository(
         termux = termuxGateway,

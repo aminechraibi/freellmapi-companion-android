@@ -29,9 +29,14 @@ jobs:
           VERSION_NAME=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
           VERSION_CODE=$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
           TAG="v${VERSION_NAME}"
+          EXPECTED_APK="FreeLLMAPI-Companion-${VERSION_NAME}.apk"
+          EXPECTED_SHA="${EXPECTED_APK}.sha256"
+          HEAD_COMMIT=$(git rev-parse HEAD)
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "expected_apk=${EXPECTED_APK}" >> "$GITHUB_OUTPUT"
+          echo "expected_sha=${EXPECTED_SHA}" >> "$GITHUB_OUTPUT"
 
           if ! [[ "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::Invalid semver versionName: $VERSION_NAME"
@@ -42,19 +47,35 @@ jobs:
             exit 1
           fi
 
-          # Check whether a complete published GitHub Release already exists for this tag.
-          # Allows safe retry if a previous release failed before publishing or missed APK assets.
-          RELEASE_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>/dev/null || echo "")
+          # Enforce tag-to-commit consistency if the git tag already exists.
+          TAG_COMMIT=$(git rev-list -n 1 "refs/tags/${TAG}" 2>/dev/null || echo "")
+          if [ -n "$TAG_COMMIT" ] && [ "$TAG_COMMIT" != "$HEAD_COMMIT" ]; then
+            echo "::error::Tag ${TAG} already points to commit ${TAG_COMMIT}, which differs from HEAD (${HEAD_COMMIT}). Bump versionName/versionCode or remove the stale tag to preserve tag-to-commit consistency."
+            exit 1
+          fi
+
+          # Query all releases (including drafts, which /releases/tags/{tag} hides with 404).
+          # A release is considered complete ONLY when published with both expected APK and SHA-256 assets.
+          RELEASE_JSON=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"${TAG}\")" 2>/dev/null | jq -s '.[0] // empty' || echo "")
           if [ -n "$RELEASE_JSON" ]; then
             IS_DRAFT=$(echo "$RELEASE_JSON" | jq -r '.draft // false')
-            APK_COUNT=$(echo "$RELEASE_JSON" | jq -r '[.assets[]? | select(.name | endswith(".apk"))] | length')
-            if [ "$IS_DRAFT" = "false" ] && [ "$APK_COUNT" -gt 0 ]; then
+            TARGET_COMMIT=$(echo "$RELEASE_JSON" | jq -r '.target_commitish // ""')
+            HAS_APK=$(echo "$RELEASE_JSON" | jq -r --arg apk "$EXPECTED_APK" '[.assets[]? | select(.name == $apk)] | length')
+            HAS_SHA=$(echo "$RELEASE_JSON" | jq -r --arg sha "$EXPECTED_SHA" '[.assets[]? | select(.name == $sha)] | length')
+
+            if [ "$IS_DRAFT" = "false" ] && [ "$HAS_APK" -gt 0 ] && [ "$HAS_SHA" -gt 0 ]; then
               echo "publish_needed=false" >> "$GITHUB_OUTPUT"
-              echo "Published release ${TAG} already exists with ${APK_COUNT} APK asset(s); skipping."
+              echo "Published release ${TAG} already exists with ${EXPECTED_APK} and ${EXPECTED_SHA}; skipping."
               exit 0
-            else
-              echo "Existing release ${TAG} is incomplete (draft=${IS_DRAFT}, apks=${APK_COUNT}); retrying publish."
             fi
+
+            # Reject retrying an incomplete release pinned to a different full commit SHA.
+            if [[ "$TARGET_COMMIT" =~ ^[0-9a-f]{40}$ ]] && [ "$TARGET_COMMIT" != "$HEAD_COMMIT" ]; then
+              echo "::error::Existing incomplete release ${TAG} targets commit ${TARGET_COMMIT}, which differs from HEAD (${HEAD_COMMIT}). Bump versionName/versionCode or delete the stale release to preserve tag-to-commit consistency."
+              exit 1
+            fi
+
+            echo "Existing release ${TAG} is incomplete (draft=${IS_DRAFT}, has_apk=${HAS_APK}, has_sha256=${HAS_SHA}); retrying publish for commit ${HEAD_COMMIT}."
           fi
 
           # Validate monotonically increasing versionCode against the highest previously tagged release.
@@ -90,11 +111,49 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK (API 37)
+      - name: Configure & verify Android SDK (API 37.0)
         if: steps.version.outputs.publish_needed == 'true'
-        uses: android-actions/setup-android@v3
-        with:
-          packages: "platform-tools platforms;android-37 build-tools;36.0.0"
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::ANDROID_SDK_ROOT / ANDROID_HOME is not set on this runner."
+            exit 1
+          fi
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+
+          echo "Pre-installed platforms:"
+          ls -1 "${SDK_ROOT}/platforms" 2>/dev/null || echo "(none)"
+          echo "Pre-installed build-tools:"
+          ls -1 "${SDK_ROOT}/build-tools" 2>/dev/null || echo "(none)"
+
+          SDKMANAGER=$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n1 || true)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found under ${SDK_ROOT}/cmdline-tools."
+            exit 1
+          fi
+          echo "Using sdkmanager: ${SDKMANAGER}"
+          yes | "$SDKMANAGER" --sdk_root="${SDK_ROOT}" --licenses >/dev/null || true
+
+          MISSING=""
+          [ -d "${SDK_ROOT}/platform-tools" ] || MISSING="${MISSING} platform-tools"
+          [ -d "${SDK_ROOT}/platforms/android-37.0" ] || MISSING="${MISSING} platforms;android-37.0"
+          [ -d "${SDK_ROOT}/build-tools/37.0.0" ] || MISSING="${MISSING} build-tools;37.0.0"
+
+          if [ -n "$MISSING" ]; then
+            echo "Installing missing stable SDK packages:${MISSING}"
+            SDK_LIST=$("$SDKMANAGER" --sdk_root="${SDK_ROOT}" --channel=0 --list 2>/dev/null || true)
+            if ! printf '%s\n' "$SDK_LIST" | grep -Fq "platforms;android-37.0"; then
+              echo "Updating cmdline-tools;latest to resolve API 37.0 packages..."
+              "$SDKMANAGER" --sdk_root="${SDK_ROOT}" --channel=0 "cmdline-tools;latest"
+              SDKMANAGER=$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n1)
+              yes | "$SDKMANAGER" --sdk_root="${SDK_ROOT}" --licenses >/dev/null || true
+            fi
+            # shellcheck disable=SC2086
+            "$SDKMANAGER" --sdk_root="${SDK_ROOT}" --channel=0 $MISSING
+          else
+            echo "Reusing pre-installed platform-tools, platforms/android-37.0, and build-tools/37.0.0."
+          fi
 
       - name: Setup Gradle
         if: steps.version.outputs.publish_needed == 'true'
@@ -165,6 +224,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: FreeLLMAPI Companion ${{ steps.version.outputs.tag }}
           body_path: release-notes.md
           files: release-assets/*

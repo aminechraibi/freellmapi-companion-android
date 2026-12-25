@@ -8,6 +8,9 @@
     <!-- Required by Termux RUN_COMMAND Intent API (no extra storage/location/overlay permissions) -->
     <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
 
+    <!-- Optional on Android 13+: used only to alert users when Android blocks a background widget action -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <!-- Minimal package visibility for Termux only (avoids QUERY_ALL_PACKAGES) -->
     <queries>
         <package android:name="com.termux" />

@@ -5,11 +5,15 @@ import com.aminechraibi.freellmapicompanion.data.model.EndpointHealth
 import com.aminechraibi.freellmapicompanion.data.model.EndpointStatus
 import com.aminechraibi.freellmapicompanion.data.model.NetworkMode
 import com.aminechraibi.freellmapicompanion.data.model.ServerState
+import com.aminechraibi.freellmapicompanion.domain.BackgroundRestrictedException
 import com.aminechraibi.freellmapicompanion.domain.ServerRepository
+import com.aminechraibi.freellmapicompanion.domain.StartCancelledException
 import com.aminechraibi.freellmapicompanion.network.GatewayHttpClient
 import com.aminechraibi.freellmapicompanion.network.UpstreamReleaseInfo
+import com.aminechraibi.freellmapicompanion.termux.RealTermuxGateway
 import com.aminechraibi.freellmapicompanion.termux.TermuxCommandResult
 import com.aminechraibi.freellmapicompanion.termux.TermuxGateway
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -325,5 +329,83 @@ class ServerRepositoryTest {
 
         assertTrue(snap.isLanBound)
         assertTrue(snap.statusDetail.orEmpty().contains("LAN IP", ignoreCase = true))
+    }
+
+    @Test
+    fun `stopServer interrupts active startServer polling and completes STOPPED`() = runTest {
+        var alive = false
+        val startedPolling = CompletableDeferred<Unit>()
+        val allowStopToResume = CompletableDeferred<Unit>()
+        var fakeTime = 0L
+
+        val http = FakeHttpClient() // offline during boot
+        val termux = FakeTermuxGateway().apply {
+            handler = { script ->
+                when {
+                    script.contains("tmux new-session") -> {
+                        alive = true
+                        TermuxCommandResult(stdout = "STARTED", exitCode = 0)
+                    }
+                    script.contains("send-keys") -> {
+                        alive = false
+                        TermuxCommandResult(stdout = "STOPPED_GRACEFUL", exitCode = 0)
+                    }
+                    else -> TermuxCommandResult(
+                        stdout = "DIR_EXISTS=true\nTMUX_INSTALLED=true\nSESSION_ALIVE=$alive",
+                        exitCode = 0
+                    )
+                }
+            }
+        }
+        val repo = ServerRepository(
+            termux = termux,
+            httpClient = http,
+            logger = null,
+            localIpProvider = { null },
+            clock = { fakeTime += 100L; fakeTime },
+            delayFn = {
+                if (!startedPolling.isCompleted) {
+                    startedPolling.complete(Unit)
+                    allowStopToResume.await()
+                }
+            }
+        )
+
+        val startDeferred = async { repo.startServer(defaultSettings) }
+        startedPolling.await()
+
+        val stopDeferred = async { repo.stopServer(defaultSettings) }
+        allowStopToResume.complete(Unit)
+
+        val startResult = startDeferred.await()
+        val stopResult = stopDeferred.await()
+
+        assertTrue(startResult.isFailure)
+        assertTrue(startResult.exceptionOrNull() is StartCancelledException)
+        assertTrue(stopResult.isSuccess)
+        assertEquals(ServerState.STOPPED, stopResult.getOrNull()?.state)
+    }
+
+    @Test
+    fun `background restricted dispatch returns BackgroundRestrictedException and flags snapshot`() = runTest {
+        val termux = FakeTermuxGateway().apply {
+            handler = { script ->
+                if (script.contains("tmux new-session")) {
+                    TermuxCommandResult(
+                        rawErrorCode = RealTermuxGateway.ERR_BACKGROUND_RESTRICTED,
+                        hasInternalError = true,
+                        errorMessage = "Android blocked starting Termux in the background."
+                    )
+                } else {
+                    TermuxCommandResult(stdout = "DIR_EXISTS=true\nTMUX_INSTALLED=true\nSESSION_ALIVE=false", exitCode = 0)
+                }
+            }
+        }
+        val repo = ServerRepository(termux, FakeHttpClient(), null, { null }, delayFn = {})
+
+        val res = repo.startServer(defaultSettings)
+        assertTrue(res.isFailure)
+        assertTrue(res.exceptionOrNull() is BackgroundRestrictedException)
+        assertTrue(repo.snapshot.value.backgroundRestricted)
     }
 }

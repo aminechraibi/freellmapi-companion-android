@@ -32,6 +32,9 @@ data class TermuxCommandResult(
             errorMessage.isNullOrBlank() &&
             exitCode == 0
 
+    val isBackgroundRestricted: Boolean
+        get() = rawErrorCode == RealTermuxGateway.ERR_BACKGROUND_RESTRICTED
+
     val errorCode: Int
         get() = when {
             rawErrorCode == null -> 0

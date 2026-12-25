@@ -82,7 +82,8 @@ data class ServerSnapshot(
     val lastCheckedEpochMs: Long? = null,
     val lastSuccessfulCheckEpochMs: Long? = null,
     val statusDetail: String? = null,
-    val correctiveAction: CorrectiveAction? = null
+    val correctiveAction: CorrectiveAction? = null,
+    val backgroundRestricted: Boolean = false
 ) {
     val activeHost: String
         get() = if (networkMode == NetworkMode.LAN && !localIpAddress.isNullOrBlank()) {

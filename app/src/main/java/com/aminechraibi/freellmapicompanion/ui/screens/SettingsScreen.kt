@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BatteryAlert
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.SystemUpdateAlt
 import androidx.compose.material.icons.outlined.Tune
@@ -82,6 +83,8 @@ fun SettingsScreen(
     onOpenSetup: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onOpenUrl: (String) -> Unit,
+    fallbackAlertsEnabled: Boolean = true,
+    onRequestNotificationPermission: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var termuxHome by remember(settings.termuxHomePath) { mutableStateOf(settings.termuxHomePath) }
@@ -259,6 +262,18 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (!fallbackAlertsEnabled) {
+                            OutlinedButton(
+                                onClick = onRequestNotificationPermission,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("enable_fallback_alerts_button")
+                            ) {
+                                Icon(Icons.Outlined.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Enable Background Fallback Alerts")
+                            }
+                        }
                     }
                 }
             }

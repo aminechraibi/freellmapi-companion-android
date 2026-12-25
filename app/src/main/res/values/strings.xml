@@ -22,6 +22,10 @@
     <string name="widget_action_dashboard_label">FreeLLMAPI Dashboard (1×1)</string>
     <string name="widget_action_status_label">FreeLLMAPI Status (1×1)</string>
 
+    <!-- Notifications -->
+    <string name="notification_channel_fallback_name">Widget fallback alerts</string>
+    <string name="notification_channel_fallback_desc">Notifies you when Android blocks a widget server action in the background so you can retry in the app.</string>
+
     <!-- Upstream Links -->
     <string name="url_upstream_freellmapi">https://github.com/tashfeenahmed/freellmapi</string>
     <string name="url_termux_docs">https://github.com/termux/termux-app/wiki/RUN_COMMAND-Intent</string>

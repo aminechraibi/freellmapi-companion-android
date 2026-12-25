@@ -2,6 +2,16 @@
 
 All notable changes to **FreeLLMAPI Companion** are documented in this file.
 
+## [1.0.2] - 2026-12-25
+
+### Fixed
+- **Strict Termux service dispatch:** Removed the always-true `|| true` check in `RealTermuxGateway` so a `null` return from `startService()` properly reports `ERR_DISPATCH_FAILED` and cleans up pending intents/callbacks.
+- **Serialized, deduplicating widget commands:** Replaced `ExistingWorkPolicy.KEEP` with a persistent FIFO `WidgetCommandQueue` and execution `Mutex`. Identical consecutive requests are deduplicated while meaningful subsequent commands (especially `Stop` during `Start`) are preserved and cooperatively interrupt startup polling instead of being dropped or cancelled by WorkManager chain failures.
+- **Accurate WorkManager outcomes:** `WidgetCommandWorker` now returns `Result.success(data)` or `Result.failure(data)` reflecting the real server operation outcome and error state.
+- **Background service restriction fallback:** Added `WidgetFallbackNotifier` to persist pending retry commands directly onto Glance widgets and post an actionable local notification (with optional `POST_NOTIFICATIONS` on Android 13+) when Android blocks starting Termux in the background.
+- **Hardened release recovery:** `.github/workflows/release.yml` now checks all releases including drafts, verifies both expected `.apk` and `.apk.sha256` assets before skipping, and enforces strict tag-to-commit consistency via `git rev-list` and `target_commitish`.
+- **Android 17 CI SDK setup:** Updated both `.github/workflows/ci.yml` and `.github/workflows/release.yml` to reuse the runner's pre-installed Android SDK and install the exact stable `platforms;android-37.0` and `build-tools;37.0.0` identifiers (fixing `Failed to find package 'platforms;android-37'`).
+
 ## [1.0.1] - 2026-12-25
 
 ### Fixed

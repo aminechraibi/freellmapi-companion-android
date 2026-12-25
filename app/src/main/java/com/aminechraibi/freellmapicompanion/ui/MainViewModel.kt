@@ -22,6 +22,7 @@ import com.aminechraibi.freellmapicompanion.data.model.WidgetConfig
 import com.aminechraibi.freellmapicompanion.data.model.WidgetDensity
 import com.aminechraibi.freellmapicompanion.domain.StatusCheckWorker
 import com.aminechraibi.freellmapicompanion.termux.CommandValidator
+import com.aminechraibi.freellmapicompanion.widget.WidgetFallbackNotifier
 import com.aminechraibi.freellmapicompanion.widget.WidgetType
 import com.aminechraibi.freellmapicompanion.widget.WidgetUpdateHelper
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -104,6 +105,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = serverRepo.startServer(settings.value)
             res.onSuccess {
+                WidgetFallbackNotifier.clearFallback(getApplication())
+                WidgetUpdateHelper.updateAllWidgets(getApplication())
                 _events.tryEmit(UiEvent.ShowMessage("FreeLLMAPI is running."))
             }.onFailure { err ->
                 _events.tryEmit(UiEvent.ShowMessage(err.message ?: "Failed to start server."))
@@ -115,6 +118,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = serverRepo.stopServer(settings.value)
             res.onSuccess {
+                WidgetFallbackNotifier.clearFallback(getApplication())
+                WidgetUpdateHelper.updateAllWidgets(getApplication())
                 _events.tryEmit(UiEvent.ShowMessage(it.statusDetail ?: "FreeLLMAPI stopped."))
             }.onFailure { err ->
                 _events.tryEmit(UiEvent.ShowMessage(err.message ?: "Failed to stop server."))
@@ -126,6 +131,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = serverRepo.restartServer(settings.value)
             res.onSuccess {
+                WidgetFallbackNotifier.clearFallback(getApplication())
+                WidgetUpdateHelper.updateAllWidgets(getApplication())
                 _events.tryEmit(UiEvent.ShowMessage("FreeLLMAPI restarted."))
             }.onFailure { err ->
                 _events.tryEmit(UiEvent.ShowMessage(err.message ?: "Failed to restart server."))
@@ -134,6 +141,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun executeWidgetCommand(command: String) {
+        WidgetFallbackNotifier.clearFallback(getApplication())
         when (command) {
             com.aminechraibi.freellmapicompanion.widget.WidgetCommandWorker.CMD_START -> startServer()
             com.aminechraibi.freellmapicompanion.widget.WidgetCommandWorker.CMD_STOP -> stopServer()
@@ -141,6 +149,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             com.aminechraibi.freellmapicompanion.widget.WidgetCommandWorker.CMD_TOGGLE -> {
                 viewModelScope.launch {
                     serverRepo.toggleServer(settings.value)
+                        .onSuccess {
+                            WidgetFallbackNotifier.clearFallback(getApplication())
+                            WidgetUpdateHelper.updateAllWidgets(getApplication())
+                        }
                         .onFailure { _events.tryEmit(UiEvent.ShowMessage(it.message ?: "Toggle failed.")) }
                 }
             }
