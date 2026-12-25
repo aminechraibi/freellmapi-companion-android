@@ -28,11 +28,14 @@ object TermuxScripts {
             echo "TMUX_VER=$(command -v tmux >/dev/null 2>&1 && tmux -V 2>/dev/null | head -n1 || echo MISSING)"
             if [ -d $qDir ]; then
               echo "DIR_EXISTS=true"
+              echo "DIR_IS_FILE=false"
               if [ -d $qDir/node_modules ]; then echo "DEPS_EXISTS=true"; else echo "DEPS_EXISTS=false"; fi
               if [ -f $qDir/package.json ]; then
+                echo "PKG_JSON_EXISTS=true"
                 echo "PKG_VERSION=$(node -e "try{console.log(require(process.argv[1]).version||'')}catch(e){}" $qDir/package.json 2>/dev/null)"
                 echo "PKG_SCRIPTS=$(node -e "try{console.log(Object.keys(require(process.argv[1]).scripts||{}).join(','))}catch(e){}" $qDir/package.json 2>/dev/null)"
               else
+                echo "PKG_JSON_EXISTS=false"
                 echo "PKG_VERSION="
                 echo "PKG_SCRIPTS="
               fi
@@ -43,7 +46,9 @@ object TermuxScripts {
               fi
             else
               echo "DIR_EXISTS=false"
+              if [ -e $qDir ]; then echo "DIR_IS_FILE=true"; else echo "DIR_IS_FILE=false"; fi
               echo "DEPS_EXISTS=false"
+              echo "PKG_JSON_EXISTS=false"
               echo "PKG_VERSION="
               echo "PKG_SCRIPTS="
               echo "GIT_COMMIT="
@@ -267,9 +272,54 @@ object TermuxScripts {
         return Result.success(script)
     }
 
+    val ALLOWED_TERMUX_PACKAGES = setOf("nodejs-lts", "git", "tmux")
+
+    /**
+     * Installs only allowlisted, missing Termux runtime packages without touching user files.
+     */
+    fun buildInstallPackagesScript(packages: List<String>): Result<String> {
+        val safePackages = packages.map { it.trim() }.distinct().filter { it.isNotBlank() }
+        if (safePackages.isEmpty()) {
+            return Result.failure(IllegalArgumentException("No packages specified for installation."))
+        }
+        val disallowed = safePackages.firstOrNull { it !in ALLOWED_TERMUX_PACKAGES }
+        if (disallowed != null) {
+            return Result.failure(IllegalArgumentException("Package '$disallowed' is not in the allowlist."))
+        }
+        val pkgArgs = safePackages.joinToString(" ")
+        val script = """
+            set -e
+            pkg update -y
+            pkg install -y $pkgArgs
+            echo "PKGS_OK"
+        """.trimIndent()
+        return Result.success(script)
+    }
+
+    /**
+     * Safely installs missing npm dependencies inside an existing FreeLLMAPI installation
+     * without deleting or overwriting databases, .env files, credentials, or configs.
+     */
+    fun buildInstallDependenciesScript(settings: AppSettings): Result<String> {
+        val dir = CommandValidator.validateInstallDir(settings.installDir).getOrElse { return Result.failure(it) }
+        val home = CommandValidator.validateTermuxHomePath(settings.termuxHomePath).getOrElse { return Result.failure(it) }
+        val absDir = CommandValidator.resolveToTermuxAbsolutePath(dir, home)
+        val qDir = CommandValidator.shellQuote(absDir)
+
+        val script = """
+            set -e
+            if [ ! -d $qDir ]; then echo "ERR_NO_DIR"; exit 2; fi
+            if [ ! -f $qDir/package.json ]; then echo "ERR_NO_PKG"; exit 3; fi
+            if ! command -v npm >/dev/null 2>&1; then echo "ERR_NO_NPM"; exit 4; fi
+            cd $qDir && npm install --no-audit --no-fund
+            echo "DEPS_OK"
+        """.trimIndent()
+        return Result.success(script)
+    }
+
     /**
      * Explicit user-approved installation of the official upstream FreeLLMAPI repo.
-     * Never overwrites an existing directory.
+     * Never overwrites any existing directory, file, symlink, database, or config.
      */
     fun buildInstallScript(settings: AppSettings): Result<String> {
         val dir = CommandValidator.validateInstallDir(settings.installDir).getOrElse { return Result.failure(it) }
@@ -279,7 +329,7 @@ object TermuxScripts {
 
         val script = """
             set -e
-            if [ -d $qDir ]; then
+            if [ -e $qDir ]; then
               echo "ALREADY_EXISTS"
               exit 2
             fi

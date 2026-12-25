@@ -24,13 +24,17 @@ data class WidgetCommandOutcome(
     val errorMessage: String? = null,
     val backgroundRestricted: Boolean = false,
     val supersededCommands: List<String> = emptyList(),
-    val cancelledByNewerCommand: Boolean = false
+    val cancelledByNewerCommand: Boolean = false,
+    val alreadyHandled: Boolean = false,
+    val drainedCount: Int = 1
 ) {
     fun toOutputData(): Data = Data.Builder()
         .putString(WidgetCommandWorker.KEY_COMMAND, command)
         .putString(WidgetCommandWorker.KEY_RESULT_STATE, state.name)
         .putBoolean(WidgetCommandWorker.KEY_BACKGROUND_RESTRICTED, backgroundRestricted)
         .putBoolean(WidgetCommandWorker.KEY_CANCELLED_BY_NEWER, cancelledByNewerCommand)
+        .putBoolean(WidgetCommandWorker.KEY_ALREADY_HANDLED, alreadyHandled)
+        .putInt(WidgetCommandWorker.KEY_DRAINED_COUNT, drainedCount)
         .apply {
             if (!errorMessage.isNullOrBlank()) {
                 putString(WidgetCommandWorker.KEY_ERROR_MESSAGE, errorMessage)
@@ -46,14 +50,13 @@ data class WidgetCommandOutcome(
  * Lifecycle-safe WorkManager worker for executing Start/Stop/Restart/Toggle/Refresh
  * actions triggered from Jetpack Glance widgets outside the short BroadcastReceiver window.
  *
- * Uses [WidgetCommandQueue] + an in-process [Mutex] instead of ExistingWorkPolicy.KEEP or
- * APPEND chains so that:
- * - Identical consecutive requests are deduplicated without extra work.
- * - Meaningful subsequent commands (especially Stop during Start) are never silently dropped
- *   and are never cancelled by an upstream WorkManager Result.failure().
- * - Each worker returns an accurate Result.success()/Result.failure() with outcome metadata.
- * - Android background service restrictions trigger a reliable, user-visible fallback in both
- *   the widget UI and an actionable notification (when notifications are permitted).
+ * Guarantees:
+ * - Never falls back to stale worker inputData when the queue is empty, preventing
+ *   resurrection of superseded Start commands or duplicate execution after process recovery.
+ * - Drains all queued commands inside a single executionMutex critical section so no
+ *   command is silently stranded.
+ * - Rolls back the queue entry if WorkManager.enqueue() throws, preventing phantom deduplication.
+ * - Returns accurate Result.success()/Result.failure() with outcome metadata.
  */
 class WidgetCommandWorker(
     appContext: Context,
@@ -71,53 +74,42 @@ class WidgetCommandWorker(
         val queue = app.container.widgetCommandQueue
         val repo = app.container.serverRepository
         val settingsRepo = app.container.settingsRepository
+        val logger = app.container.diagnosticLogger
 
-        val outcome = executionMutex.withLock {
-            val polled = queue.pollNext()
-            val command = polled?.command
-                ?: inputData.getString(KEY_COMMAND)?.takeIf { it.isNotBlank() }
-                ?: return@withLock null
-
-            val superseded = polled?.supersededCommands.orEmpty()
-            try {
-                val settings = settingsRepo.getSettings()
-                executeCommand(repo, settings, command, superseded)
-            } catch (e: Exception) {
-                WidgetCommandOutcome(
-                    command = command,
-                    succeeded = false,
-                    state = repo.snapshot.value.state,
-                    errorMessage = e.message ?: "Unexpected error executing $command.",
-                    backgroundRestricted = e is BackgroundRestrictedException,
-                    supersededCommands = superseded
-                )
-            } finally {
-                if (polled != null) {
-                    queue.finishActive(command)
-                }
-            }
-        } ?: return Result.success(
-            Data.Builder()
-                .putString(KEY_RESULT_STATE, ServerState.UNKNOWN.name)
-                .build()
-        )
-
-        when {
-            outcome.backgroundRestricted -> {
-                WidgetFallbackNotifier.showBackgroundBlockedFallback(
-                    context = applicationContext,
-                    command = outcome.command,
-                    errorMessage = outcome.errorMessage
-                )
-            }
-            outcome.succeeded -> {
-                WidgetFallbackNotifier.clearFallback(applicationContext)
-            }
+        queue.consumeRecoveredInterruptedCommand()?.let { interrupted ->
+            logger.warn("widget_queue", "Recovered after process death while '$interrupted' was active; cleared stale lock.")
+        }
+        queue.consumeLastDroppedCommand()?.let { dropped ->
+            logger.warn("widget_queue", "Queue reached capacity; dropped oldest '$dropped' to preserve newer commands.")
         }
 
-        WidgetUpdateHelper.updateAllWidgets(applicationContext)
+        val outcome = executionMutex.withLock {
+            drainQueue(queue, repo) { settingsRepo.getSettings() }
+        } ?: WidgetCommandOutcome(
+            command = inputData.getString(KEY_COMMAND).orEmpty(),
+            succeeded = true,
+            state = repo.snapshot.value.state,
+            alreadyHandled = true,
+            drainedCount = 0
+        )
 
-        return if (outcome.succeeded) {
+        if (!outcome.alreadyHandled) {
+            when {
+                outcome.backgroundRestricted -> {
+                    WidgetFallbackNotifier.showBackgroundBlockedFallback(
+                        context = applicationContext,
+                        command = outcome.command,
+                        errorMessage = outcome.errorMessage
+                    )
+                }
+                outcome.succeeded -> {
+                    WidgetFallbackNotifier.clearFallback(applicationContext)
+                }
+            }
+            WidgetUpdateHelper.updateAllWidgets(applicationContext)
+        }
+
+        return if (outcome.succeeded || outcome.alreadyHandled) {
             Result.success(outcome.toOutputData())
         } else {
             Result.failure(outcome.toOutputData())
@@ -131,6 +123,8 @@ class WidgetCommandWorker(
         const val KEY_BACKGROUND_RESTRICTED = "widget_background_restricted"
         const val KEY_CANCELLED_BY_NEWER = "widget_cancelled_by_newer"
         const val KEY_SUPERSEDED = "widget_superseded_commands"
+        const val KEY_ALREADY_HANDLED = "widget_already_handled"
+        const val KEY_DRAINED_COUNT = "widget_drained_count"
 
         const val CMD_START = "start"
         const val CMD_STOP = "stop"
@@ -141,6 +135,47 @@ class WidgetCommandWorker(
         const val WORK_TAG = "freellmapi_widget_command"
 
         private val executionMutex = Mutex()
+
+        /**
+         * Drains pending commands strictly from [queue] without EVER falling back to stale
+         * WorkManager inputData. Ensures superseded commands are skipped and later commands
+         * queued mid-execution are processed immediately in FIFO order.
+         */
+        internal suspend fun drainQueue(
+            queue: WidgetCommandQueue,
+            repo: ServerRepository,
+            settingsProvider: suspend () -> AppSettings
+        ): WidgetCommandOutcome? {
+            var lastOutcome: WidgetCommandOutcome? = null
+            val allSuperseded = mutableListOf<String>()
+            var executed = 0
+
+            while (true) {
+                val polled = queue.pollNext() ?: break
+                allSuperseded.addAll(polled.supersededCommands)
+                try {
+                    val settings = settingsProvider()
+                    val current = executeCommand(repo, settings, polled.command, allSuperseded.toList())
+                    executed += 1
+                    lastOutcome = current.copy(drainedCount = executed)
+                } catch (e: Exception) {
+                    executed += 1
+                    lastOutcome = WidgetCommandOutcome(
+                        command = polled.command,
+                        succeeded = false,
+                        state = repo.snapshot.value.state,
+                        errorMessage = e.message ?: "Unexpected error executing ${polled.command}.",
+                        backgroundRestricted = e is BackgroundRestrictedException,
+                        supersededCommands = allSuperseded.toList(),
+                        drainedCount = executed
+                    )
+                } finally {
+                    queue.finishActive(polled.command, polled.id)
+                }
+            }
+
+            return lastOutcome
+        }
 
         /**
          * Core command executor shared by WorkManager and JVM/Robolectric regression tests.
@@ -215,18 +250,19 @@ class WidgetCommandWorker(
         /**
          * Enqueues a widget command into the serialized deduplicating queue and dispatches
          * a WorkManager worker if the command was not deduplicated.
-         *
-         * Returns true if a new worker was enqueued, false if deduplicated or unavailable.
+         * Rolls back the queue entry if WorkManager rejects scheduling.
          */
         fun enqueue(context: Context, command: String): Boolean {
             val appContext = context.applicationContext
             val app = appContext as? FreeLLMApplication ?: return false
-            val outcome = app.container.widgetCommandQueue.enqueue(command)
+            val queue = app.container.widgetCommandQueue
+            val outcome = queue.enqueue(command)
             if (outcome is EnqueueOutcome.Deduplicated) {
                 return false
             }
 
-            if ((outcome as EnqueueOutcome.Enqueued).interruptActiveStart) {
+            val enqueued = outcome as EnqueueOutcome.Enqueued
+            if (enqueued.interruptActiveStart) {
                 app.container.serverRepository.requestCancelActiveStart()
             }
 
@@ -240,12 +276,12 @@ class WidgetCommandWorker(
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .build()
 
-            // Enqueue independently so an upstream Result.failure() never cancels a queued Stop.
-            // Serialization and deduplication are enforced by WidgetCommandQueue + executionMutex.
             return runCatching {
                 WorkManager.getInstance(appContext).enqueue(request)
                 true
             }.getOrElse {
+                // Roll back so the user's retry is never silently deduplicated as "already queued".
+                queue.rollback(enqueued.id)
                 WidgetFallbackNotifier.showBackgroundBlockedFallback(
                     context = appContext,
                     command = command,

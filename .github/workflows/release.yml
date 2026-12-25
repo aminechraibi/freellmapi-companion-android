@@ -11,6 +11,10 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  ROBOLECTRIC_SDK_VERSION: 16-robolectric-13921718-i7
+  ROBOLECTRIC_GROUP_PATH: org/robolectric/android-all-instrumented
+
 jobs:
   build-and-verify:
     runs-on: ubuntu-latest
@@ -164,21 +168,83 @@ jobs:
             echo "Reusing pre-installed platform-tools, platforms/android-37.0, and build-tools/37.0.0."
           fi
 
+      - name: Cache Robolectric runtime SDK jar
+        if: steps.version.outputs.publish_needed == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/${{ env.ROBOLECTRIC_GROUP_PATH }}/${{ env.ROBOLECTRIC_SDK_VERSION }}
+          key: robolectric-android-all-instrumented-${{ env.ROBOLECTRIC_SDK_VERSION }}-v1
+
+      - name: Pre-fetch & verify Robolectric SDK artifact (bounded retries)
+        if: steps.version.outputs.publish_needed == 'true'
+        run: |
+          set -e
+          DEST="${HOME}/.m2/repository/${ROBOLECTRIC_GROUP_PATH}/${ROBOLECTRIC_SDK_VERSION}"
+          BASE_URL="https://repo1.maven.org/maven2/${ROBOLECTRIC_GROUP_PATH}/${ROBOLECTRIC_SDK_VERSION}"
+          PREFIX="android-all-instrumented-${ROBOLECTRIC_SDK_VERSION}"
+          mkdir -p "$DEST"
+
+          fetch_file() {
+            NAME="$1"
+            URL="${BASE_URL}/${NAME}"
+            TARGET="${DEST}/${NAME}"
+            TMP="${TARGET}.tmp"
+            curl --fail --location --silent --show-error \
+              --retry 5 --retry-delay 5 --retry-max-time 240 --retry-all-errors \
+              --connect-timeout 30 --max-time 300 \
+              -o "$TMP" "$URL"
+            mv "$TMP" "$TARGET"
+          }
+
+          verify_artifact() {
+            NAME="$1"
+            FILE="${DEST}/${NAME}"
+            HASH_FILE="${DEST}/${NAME}.sha512"
+            if [ ! -s "$FILE" ] || [ ! -s "$HASH_FILE" ]; then
+              return 1
+            fi
+            EXPECTED=$(awk '{print tolower($1)}' "$HASH_FILE" | tr -d '\r\n ')
+            ACTUAL=$(sha512sum "$FILE" | awk '{print tolower($1)}')
+            [ -n "$EXPECTED" ] && [ "$EXPECTED" = "$ACTUAL" ]
+          }
+
+          for EXT in pom jar; do
+            ART="${PREFIX}.${EXT}"
+            if ! verify_artifact "$ART"; then
+              echo "Fetching ${ART} and ${ART}.sha512 from Maven Central…"
+              rm -f "${DEST}/${ART}.tmp" "${DEST}/${ART}.sha512.tmp"
+              fetch_file "${ART}.sha512"
+              fetch_file "${ART}"
+              if ! verify_artifact "$ART"; then
+                echo "::error::SHA-512 verification failed for ${ART} after download."
+                rm -f "${DEST}/${ART}" "${DEST}/${ART}.sha512"
+                exit 1
+              fi
+            else
+              echo "Verified cached ${ART} (SHA-512 OK)."
+            fi
+          done
+
       - name: Setup Gradle
         if: steps.version.outputs.publish_needed == 'true'
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run unit & Robolectric tests
+      - name: Run unit & Robolectric tests (offline from verified cache)
         if: steps.version.outputs.publish_needed == 'true'
-        run: ./gradlew :app:testDebugUnitTest --stacktrace
+        run: |
+          ROBO_DIR="${HOME}/.m2/repository/${ROBOLECTRIC_GROUP_PATH}/${ROBOLECTRIC_SDK_VERSION}"
+          ./gradlew :app:testDebugUnitTest \
+            -Drobolectric.offline=true \
+            -Drobolectric.dependency.dir="$ROBO_DIR" \
+            --stacktrace
 
       - name: Run Android Lint
         if: steps.version.outputs.publish_needed == 'true'
         run: ./gradlew :app:lintDebug --stacktrace
 
-      - name: Compile instrumentation tests
+      - name: Assemble debug & instrumentation test APKs
         if: steps.version.outputs.publish_needed == 'true'
-        run: ./gradlew :app:compileDebugAndroidTestKotlin --stacktrace
+        run: ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace
 
       - name: Decode release keystore
         if: steps.version.outputs.publish_needed == 'true'
@@ -275,11 +341,27 @@ jobs:
           path: release-assets/*
           retention-days: 30
 
+      - name: Upload debug APK for instrumentation test
+        if: steps.version.outputs.publish_needed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-test-target-${{ steps.version.outputs.tag }}
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 7
+
+      - name: Upload instrumentation test APK
+        if: steps.version.outputs.publish_needed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-test-${{ steps.version.outputs.tag }}
+          path: app/build/outputs/apk/androidTest/debug/*.apk
+          retention-days: 7
+
   emulator-smoke-test:
     needs: build-and-verify
     if: needs.build-and-verify.outputs.publish_needed == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
@@ -288,6 +370,18 @@ jobs:
         with:
           name: release-${{ needs.build-and-verify.outputs.tag }}
           path: release-assets
+
+      - name: Download debug APK for instrumentation test
+        uses: actions/download-artifact@v4
+        with:
+          name: debug-test-target-${{ needs.build-and-verify.outputs.tag }}
+          path: ci-debug-apk
+
+      - name: Download instrumentation test APK
+        uses: actions/download-artifact@v4
+        with:
+          name: android-test-${{ needs.build-and-verify.outputs.tag }}
+          path: ci-android-test-apk
 
       - name: Verify APK checksum before smoke test
         run: |
@@ -303,7 +397,7 @@ jobs:
             echo "::warning::/dev/kvm is unavailable on this runner; emulator may be slow or fail to boot."
           fi
 
-      - name: Cold-start signed release APK on Android emulator
+      - name: Cold-start signed release APK & execute instrumentation tests
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -317,6 +411,8 @@ jobs:
             PKG="com.aminechraibi.freellmapicompanion"
             APK_PATH="release-assets/${{ needs.build-and-verify.outputs.expected_apk }}"
             adb shell input keyevent 82 || true
+
+            echo "=== 1. Cold-start smoke test on exact signed release APK ==="
             adb logcat -c
             adb install -r "$APK_PATH"
             adb shell am start -W -n "${PKG}/.MainActivity"
@@ -334,6 +430,26 @@ jobs:
               exit 1
             fi
             echo "Signed release APK cold-start smoke test passed (PID=${PID})."
+
+            echo "=== 2. Execute instrumentation tests (WorkManager, Room, MainActivity, Queue) ==="
+            adb uninstall "$PKG" || true
+            DEBUG_APK=$(ls ci-debug-apk/*.apk | head -n1)
+            TEST_APK=$(ls ci-android-test-apk/*.apk | head -n1)
+            adb install -r "$DEBUG_APK"
+            adb install -r "$TEST_APK"
+            adb logcat -c
+            INST_OUT=$(adb shell am instrument -w -e class "${PKG}.ReleaseStartupInstrumentedTest,${PKG}.ExampleInstrumentedTest" "${PKG}.test/androidx.test.runner.AndroidJUnitRunner" 2>&1)
+            printf '%s\n' "$INST_OUT"
+            if printf '%s\n' "$INST_OUT" | grep -Eq "FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed"; then
+              echo "::error::Instrumentation tests failed! Aborting publish."
+              adb logcat -d -b crash -b main | tail -n 120
+              exit 1
+            fi
+            if ! printf '%s\n' "$INST_OUT" | grep -q "OK ("; then
+              echo "::error::Instrumentation runner did not report OK! Aborting publish."
+              exit 1
+            fi
+            echo "Instrumentation tests passed."
 
   publish:
     needs: [ build-and-verify, emulator-smoke-test ]

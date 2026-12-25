@@ -44,8 +44,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleWidgetCommandIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_OPEN_SETUP, false) == true) {
+            intent.removeExtra(EXTRA_OPEN_SETUP)
+            viewModel.openSetupWizard()
+            return
+        }
         val cmd = intent?.getStringExtra(WidgetCommandWorker.KEY_COMMAND) ?: return
         intent.removeExtra(WidgetCommandWorker.KEY_COMMAND)
         viewModel.executeWidgetCommand(cmd)
+    }
+
+    companion object {
+        const val EXTRA_OPEN_SETUP = "extra_open_setup"
     }
 }

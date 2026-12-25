@@ -25,9 +25,9 @@ import org.robolectric.annotation.Config
 class TermuxRegressionTest {
 
     @Test
-    fun `version metadata is bumped to 1_0_3 and code 4`() {
-        assertEquals("1.0.3", BuildConfig.VERSION_NAME)
-        assertEquals(4, BuildConfig.VERSION_CODE)
+    fun `version metadata is bumped to 1_0_4 and code 5`() {
+        assertEquals("1.0.4", BuildConfig.VERSION_NAME)
+        assertEquals(5, BuildConfig.VERSION_CODE)
         assertEquals("com.aminechraibi.freellmapicompanion", BuildConfig.APPLICATION_ID)
     }
 
@@ -196,5 +196,29 @@ class TermuxRegressionTest {
         assertEquals(RealTermuxGateway.ERR_PERMISSION_DENIED, result.rawErrorCode)
         assertFalse(result.isBackgroundRestricted)
         assertEquals(beforePending, TermuxResultBus.pendingCount())
+    }
+
+    @Test
+    fun `installPackagesScript enforces strict package allowlist`() {
+        val ok = TermuxScripts.buildInstallPackagesScript(listOf("nodejs-lts", "tmux", "tmux"))
+        assertTrue(ok.isSuccess)
+        assertTrue(ok.getOrThrow().contains("pkg install -y nodejs-lts tmux"))
+        assertTrue(ok.getOrThrow().contains("PKGS_OK"))
+
+        val rejected = TermuxScripts.buildInstallPackagesScript(listOf("nodejs-lts; rm -rf /"))
+        assertTrue(rejected.isFailure)
+    }
+
+    @Test
+    fun `installDependenciesScript and installScript never delete or overwrite existing paths`() {
+        val deps = TermuxScripts.buildInstallDependenciesScript(AppSettings()).getOrThrow()
+        assertTrue(deps.contains("npm install --no-audit --no-fund"))
+        assertFalse(deps.contains("rm -rf"))
+        assertFalse(deps.contains("rm -f"))
+
+        val install = TermuxScripts.buildInstallScript(AppSettings()).getOrThrow()
+        assertTrue(install.contains("if [ -e "))
+        assertTrue(install.contains("ALREADY_EXISTS"))
+        assertFalse(install.contains("rm -rf"))
     }
 }

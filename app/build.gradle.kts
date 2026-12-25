@@ -11,8 +11,8 @@ android {
     applicationId = "com.aminechraibi.freellmapicompanion"
     minSdk = 26
     targetSdk = 37
-    versionCode = 4
-    versionName = "1.0.3"
+    versionCode = 5
+    versionName = "1.0.4"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -59,7 +59,19 @@ android {
     compose = true
     buildConfig = true
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+      all {
+        it.maxParallelForks = 1
+        listOf("robolectric.offline", "robolectric.dependency.dir").forEach { prop ->
+          System.getProperty(prop)?.takeIf { v -> v.isNotBlank() }?.let { value ->
+            it.systemProperty(prop, value)
+          }
+        }
+      }
+    }
+  }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true

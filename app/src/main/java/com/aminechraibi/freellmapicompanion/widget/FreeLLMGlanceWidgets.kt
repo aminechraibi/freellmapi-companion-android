@@ -126,6 +126,14 @@ private fun retryInAppAction(context: Context, command: String): androidx.glance
     return actionStartIntentActivity(WidgetFallbackNotifier.buildRetryActivityIntent(context, command))
 }
 
+private fun openSetupAction(context: Context): androidx.glance.action.Action {
+    val intent = Intent(context, MainActivity::class.java).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        putExtra(MainActivity.EXTRA_OPEN_SETUP, true)
+    }
+    return actionStartIntentActivity(intent)
+}
+
 @Composable
 private fun WidgetActionPill(
     label: String,
@@ -223,27 +231,29 @@ class CompactWidget : GlanceAppWidget() {
                 }
                 Spacer(GlanceModifier.width(6.dp))
                 val isActive = snapshot.state.isOnlineOrPartial
+                val needsSetup = fallbackCmd == null && snapshot.state.isSetupBlocker
                 WidgetActionPill(
-                    label = if (fallbackCmd != null) "Open" else if (isActive) "Stop" else "Start",
-                    backgroundColor = if (fallbackCmd != null) {
-                        Color(0xFFF59E0B).copy(alpha = 0.2f)
-                    } else if (isActive) {
-                        Color(0xFFEF4444).copy(alpha = 0.18f)
-                    } else {
-                        palette.accent
+                    label = when {
+                        fallbackCmd != null -> "Open"
+                        needsSetup -> "Setup"
+                        isActive -> "Stop"
+                        else -> "Start"
                     },
-                    textColor = if (fallbackCmd != null) {
-                        Color(0xFFF59E0B)
-                    } else if (isActive) {
-                        Color(0xFFEF4444)
-                    } else {
-                        palette.onAccent
+                    backgroundColor = when {
+                        fallbackCmd != null || needsSetup -> Color(0xFFF59E0B).copy(alpha = 0.2f)
+                        isActive -> Color(0xFFEF4444).copy(alpha = 0.18f)
+                        else -> palette.accent
+                    },
+                    textColor = when {
+                        fallbackCmd != null || needsSetup -> Color(0xFFF59E0B)
+                        isActive -> Color(0xFFEF4444)
+                        else -> palette.onAccent
                     },
                     compact = true,
-                    onClick = if (fallbackCmd != null) {
-                        retryInAppAction(context, fallbackCmd)
-                    } else {
-                        actionRunCallback<ToggleServerWidgetAction>()
+                    onClick = when {
+                        fallbackCmd != null -> retryInAppAction(context, fallbackCmd)
+                        needsSetup -> openSetupAction(context)
+                        else -> actionRunCallback<ToggleServerWidgetAction>()
                     }
                 )
             }
@@ -389,6 +399,20 @@ class StandardWidget : GlanceAppWidget() {
                         modifier = GlanceModifier
                             .fillMaxWidth()
                             .clickable(retryInAppAction(context, fallbackCmd))
+                    )
+                } else if (snapshot.state.isSetupBlocker) {
+                    Spacer(GlanceModifier.height(6.dp))
+                    Text(
+                        text = "${snapshot.state.label} · Tap to open Setup Wizard",
+                        style = TextStyle(
+                            color = ColorProvider(Color(0xFFF59E0B)),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        maxLines = 1,
+                        modifier = GlanceModifier
+                            .fillMaxWidth()
+                            .clickable(openSetupAction(context))
                     )
                 } else if (config.showLastChecked) {
                     Spacer(GlanceModifier.height(6.dp))
@@ -593,6 +617,20 @@ class ExtendedWidget : GlanceAppWidget() {
                         modifier = GlanceModifier
                             .fillMaxWidth()
                             .clickable(retryInAppAction(context, fallbackCmd))
+                    )
+                } else if (snapshot.state.isSetupBlocker) {
+                    Spacer(GlanceModifier.height(6.dp))
+                    Text(
+                        text = "${snapshot.state.label} · Tap to open Setup Wizard",
+                        style = TextStyle(
+                            color = ColorProvider(Color(0xFFF59E0B)),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        maxLines = 1,
+                        modifier = GlanceModifier
+                            .fillMaxWidth()
+                            .clickable(openSetupAction(context))
                     )
                 } else if (config.showLastChecked) {
                     Spacer(GlanceModifier.height(6.dp))

@@ -183,11 +183,16 @@ data class SetupCheckItem(
 data class SetupWizardState(
     val isRunningChecks: Boolean = false,
     val isInstalling: Boolean = false,
+    val installStep: String? = null,
+    val installProgressFraction: Float? = null,
     val installOutput: String? = null,
     val installError: String? = null,
+    val installRestrictedFallback: Boolean = false,
+    val installVerified: Boolean = false,
     val items: List<SetupCheckItem> = defaultSetupItems(),
     val supportedScripts: List<String> = emptyList(),
-    val externalAppsEnabled: Boolean? = null
+    val externalAppsEnabled: Boolean? = null,
+    val missingTermuxPackages: List<String> = emptyList()
 ) {
     val allCorePassed: Boolean
         get() = items.filter { it.id != "connectivity" }.all {
@@ -196,6 +201,25 @@ data class SetupWizardState(
 
     val freeLlmApiMissing: Boolean
         get() = items.firstOrNull { it.id == "install_dir" }?.status == CheckItemStatus.FAILED
+
+    val dependenciesMissing: Boolean
+        get() = items.firstOrNull { it.id == "install_dir" }?.status == CheckItemStatus.PASSED &&
+            items.firstOrNull { it.id == "dependencies" }?.status == CheckItemStatus.FAILED
+
+    val termuxMissing: Boolean
+        get() = items.firstOrNull { it.id == "termux_installed" }?.status == CheckItemStatus.FAILED
+
+    val permissionMissing: Boolean
+        get() = items.firstOrNull { it.id == "termux_installed" }?.status == CheckItemStatus.PASSED &&
+            items.firstOrNull { it.id == "run_permission" }?.status == CheckItemStatus.FAILED
+
+    val missingComponentLabels: List<String>
+        get() = items
+            .filter { it.status == CheckItemStatus.FAILED }
+            .map { it.title }
+
+    val passedCount: Int
+        get() = items.count { it.status == CheckItemStatus.PASSED }
 }
 
 fun defaultSetupItems(): List<SetupCheckItem> = listOf(

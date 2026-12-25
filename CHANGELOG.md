@@ -2,6 +2,18 @@
 
 All notable changes to **FreeLLMAPI Companion** are documented in this file.
 
+## [1.0.4] - 2026-12-25
+
+### Fixed
+- **CI Robolectric `MavenArtifactFetcher` `IOException`:** Cached `org.robolectric:android-all-instrumented:16-robolectric-13921718-i7` in `~/.m2/repository`, added atomic pre-fetch with bounded retries (`curl --retry 5`) and SHA-512 verification in both `.github/workflows/ci.yml` and `.github/workflows/release.yml`, forwarded `robolectric.offline` / `robolectric.dependency.dir` in `app/build.gradle.kts`, and set `maxParallelForks = 1` to eliminate concurrent download races. No tests are disabled or ignored.
+- **Widget queue reliability & process-death recovery:** Eliminated stale `inputData` fallback in `WidgetCommandWorker` (preventing superseded `Start` resurrection or duplicate `Stop` execution), added an atomic `drainQueue` loop, switched `WidgetCommandQueue` persistence to synchronous `commit()` with sequence IDs and active-command crash recovery, added `rollback(id)` when `WorkManager.enqueue()` fails, superseded redundant queued `Refresh` ahead of lifecycle actions, and made flood eviction prefer `Refresh` while reporting dropped commands.
+- **Missing/stopped usability:** Overview primary action now opens Setup Wizard or requests permission when setup is incomplete (disabling `Restart` safely), and Glance widgets surface a `Setup` action launching directly into the Setup Wizard (`MainActivity.EXTRA_OPEN_SETUP`).
+
+### Added
+- **Upgraded Setup Wizard:** Clearly summarizes missing components, distinguishes missing directories vs. files vs. missing `package.json` vs. missing `node_modules`, adds user confirmation dialogs for guided automatic installation and allowlisted Termux package installs (`nodejs-lts`, `git`, `tmux`), shows step-by-step progress and errors with Retry, verifies live Dashboard/API connectivity before reporting success, provides manual Termux fallback commands when Android blocks background execution, and never overwrites existing installations, databases, credentials, or configs.
+- **Real emulator instrumentation test execution:** Both `ci.yml` and `release.yml` now run `adb shell am instrument` for `ReleaseStartupInstrumentedTest` and `ExampleInstrumentedTest` in addition to the cold-start smoke test on the exact optimized signed release APK before publication.
+- **Regression tests:** Added unit/Robolectric tests for package allowlisting, non-destructive install/dependency scripts, queue rollback, `Refresh` superseding, process-death lock recovery, legacy token loading, flood eviction, and `drainQueue`.
+
 ## [1.0.3] - 2026-12-25
 
 ### Fixed

@@ -192,7 +192,9 @@ fun OverviewScreen(
                     onStart = onStart,
                     onStop = onStop,
                     onRestart = onRestart,
-                    onOpenDashboard = onOpenDashboard
+                    onOpenDashboard = onOpenDashboard,
+                    onOpenSetup = onOpenSetup,
+                    onRequestPermission = { onCorrectiveAction(CorrectiveAction.REQUEST_PERMISSION) }
                 )
             }
 
@@ -438,10 +440,13 @@ private fun HeroStatusCard(
     onStart: () -> Unit,
     onStop: () -> Unit,
     onRestart: () -> Unit,
-    onOpenDashboard: () -> Unit
+    onOpenDashboard: () -> Unit,
+    onOpenSetup: () -> Unit,
+    onRequestPermission: () -> Unit
 ) {
     val stateColor = serverStateColor(snapshot.state)
     val isActive = snapshot.state.isOnlineOrPartial
+    val isSetupBlocker = snapshot.state.isSetupBlocker
     val isBusy = actionInFlight || snapshot.state.isTransitioning
 
     HairlineCard {
@@ -486,9 +491,14 @@ private fun HeroStatusCard(
 
             Spacer(Modifier.height(20.dp))
 
-            // Primary Start / Stop CTA
+            // Primary Start / Stop / Setup CTA
             Button(
-                onClick = if (isActive) onStop else onStart,
+                onClick = when {
+                    isActive -> onStop
+                    snapshot.state == ServerState.PERMISSION_REQUIRED -> onRequestPermission
+                    isSetupBlocker -> onOpenSetup
+                    else -> onStart
+                },
                 enabled = !isBusy,
                 shape = RoundedCornerShape(14.dp),
                 colors = if (isActive) {
@@ -515,6 +525,9 @@ private fun HeroStatusCard(
                         snapshot.state == ServerState.STARTING -> "Starting…"
                         snapshot.state == ServerState.STOPPING -> "Stopping…"
                         isActive -> "Stop Server"
+                        snapshot.state == ServerState.PERMISSION_REQUIRED -> "Grant Permission"
+                        snapshot.state == ServerState.TERMUX_UNAVAILABLE -> "Install Termux"
+                        snapshot.state == ServerState.NOT_INSTALLED -> "Set Up FreeLLMAPI"
                         else -> "Start Server"
                     },
                     style = MaterialTheme.typography.labelLarge
@@ -529,7 +542,7 @@ private fun HeroStatusCard(
             ) {
                 FilledTonalButton(
                     onClick = onRestart,
-                    enabled = !isBusy,
+                    enabled = !isBusy && !isSetupBlocker,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .weight(1f)

@@ -510,24 +510,37 @@ class ServerRepository(
         )
 
         val dirExists = kv["DIR_EXISTS"] == "true"
+        val dirIsFile = kv["DIR_IS_FILE"] == "true"
+        val pkgJsonExists = kv["PKG_JSON_EXISTS"] == "true"
         updateItem(
             "install_dir",
-            if (dirExists) CheckItemStatus.PASSED else CheckItemStatus.FAILED,
-            if (dirExists) "Found existing installation at ${settings.installDir}" else "Not found at ${settings.installDir}"
+            when {
+                dirExists && pkgJsonExists -> CheckItemStatus.PASSED
+                dirExists && !pkgJsonExists -> CheckItemStatus.WARNING
+                dirIsFile -> CheckItemStatus.FAILED
+                else -> CheckItemStatus.FAILED
+            },
+            when {
+                dirExists && pkgJsonExists -> "Found existing installation at ${settings.installDir} (preserved)"
+                dirExists && !pkgJsonExists -> "Directory exists at ${settings.installDir}, but package.json is missing"
+                dirIsFile -> "A file exists at ${settings.installDir}; refusing to overwrite"
+                else -> "Not found at ${settings.installDir}"
+            }
         )
 
         val depsExists = kv["DEPS_EXISTS"] == "true"
         updateItem(
             "dependencies",
             when {
-                !dirExists -> CheckItemStatus.PENDING
+                !dirExists || !pkgJsonExists -> CheckItemStatus.PENDING
                 depsExists -> CheckItemStatus.PASSED
                 else -> CheckItemStatus.FAILED
             },
             when {
                 !dirExists -> "Waiting for installation"
+                !pkgJsonExists -> "Requires valid package.json"
                 depsExists -> "node_modules present (reusing existing install)"
-                else -> "node_modules missing; run npm install"
+                else -> "node_modules missing; tap 'Install Dependencies'"
             }
         )
 
@@ -541,13 +554,14 @@ class ServerRepository(
         updateItem(
             "scripts",
             when {
-                !dirExists -> CheckItemStatus.PENDING
+                !dirExists || !pkgJsonExists -> CheckItemStatus.PENDING
                 hasLocalCmd && hasLanCmd -> CheckItemStatus.PASSED
                 hasLocalCmd -> CheckItemStatus.WARNING
                 else -> CheckItemStatus.FAILED
             },
             when {
                 !dirExists -> "Waiting for installation"
+                !pkgJsonExists -> "Waiting for package.json"
                 scripts.isEmpty() -> "Could not read scripts from package.json"
                 else -> "Found: ${scripts.joinToString(", ")}"
             }
@@ -569,10 +583,17 @@ class ServerRepository(
             "Dashboard: ${dash.status.label} · API: ${api.status.label}"
         )
 
+        val missingPkgs = buildList {
+            if (!nodeOk || !npmOk) add("nodejs-lts")
+            if (!gitOk) add("git")
+            if (!tmuxOk) add("tmux")
+        }
+
         _setupState.value = _setupState.value.copy(
             isRunningChecks = false,
             supportedScripts = scripts,
-            externalAppsEnabled = extApps
+            externalAppsEnabled = extApps,
+            missingTermuxPackages = missingPkgs
         )
 
         val ver = kv["PKG_VERSION"]?.takeIf { it.isNotBlank() }
@@ -587,35 +608,260 @@ class ServerRepository(
         }
     }
 
+    suspend fun installMissingTermuxPackages(
+        settings: AppSettings,
+        packages: List<String> = _setupState.value.missingTermuxPackages
+    ): Result<String> {
+        if (_setupState.value.isInstalling) {
+            return Result.failure(IllegalStateException("Setup operation already running."))
+        }
+        val toInstall = packages.distinct().filter { it in TermuxScripts.ALLOWED_TERMUX_PACKAGES }
+        if (toInstall.isEmpty()) {
+            return Result.failure(IllegalArgumentException("No missing packages to install."))
+        }
+        _setupState.value = _setupState.value.copy(
+            isInstalling = true,
+            installStep = "Installing Termux packages: ${toInstall.joinToString(", ")}…",
+            installProgressFraction = 0.35f,
+            installError = null,
+            installRestrictedFallback = false,
+            installVerified = false,
+            installOutput = "Running pkg update -y && pkg install -y ${toInstall.joinToString(" ")}…"
+        )
+        return try {
+            val script = TermuxScripts.buildInstallPackagesScript(toInstall).getOrElse { err ->
+                _setupState.value = _setupState.value.copy(isInstalling = false, installStep = null, installProgressFraction = null, installError = err.message)
+                return Result.failure(err)
+            }
+            val res = runShell(script, settings, timeoutMs = 180_000L)
+            if (res.isSuccess && res.stdout.contains("PKGS_OK")) {
+                _setupState.value = _setupState.value.copy(
+                    installStep = "Verifying installed packages…",
+                    installProgressFraction = 0.85f,
+                    installOutput = "Packages installed. Re-running checks…"
+                )
+                logger?.info("setup_install", "Installed Termux packages: ${toInstall.joinToString(", ")}")
+                runSetupDiagnostics(settings)
+                _setupState.value = _setupState.value.copy(
+                    isInstalling = false,
+                    installStep = null,
+                    installProgressFraction = null,
+                    installOutput = "Packages installed and verified."
+                )
+                Result.success(res.stdout)
+            } else {
+                val msg = if (res.isBackgroundRestricted) {
+                    "Android blocked automatic execution in Termux. Run the manual command in Termux."
+                } else {
+                    res.combinedError ?: "Failed to install Termux packages."
+                }
+                _setupState.value = _setupState.value.copy(
+                    isInstalling = false,
+                    installStep = null,
+                    installProgressFraction = null,
+                    installError = msg,
+                    installRestrictedFallback = res.isBackgroundRestricted,
+                    installOutput = res.stdout.takeLast(500).ifBlank { null }
+                )
+                logger?.error("setup_install", msg, res.exitCode)
+                Result.failure(if (res.isBackgroundRestricted) BackgroundRestrictedException(msg) else IllegalStateException(msg))
+            }
+        } finally {
+            _setupState.value = _setupState.value.copy(isInstalling = false)
+        }
+    }
+
+    suspend fun installDependencies(settings: AppSettings): Result<String> {
+        if (_setupState.value.isInstalling) {
+            return Result.failure(IllegalStateException("Setup operation already running."))
+        }
+        _setupState.value = _setupState.value.copy(
+            isInstalling = true,
+            installStep = "Installing npm dependencies (preserving existing data)…",
+            installProgressFraction = 0.4f,
+            installError = null,
+            installRestrictedFallback = false,
+            installVerified = false,
+            installOutput = "Running npm install --no-audit --no-fund in ${settings.installDir}…"
+        )
+        return try {
+            val script = TermuxScripts.buildInstallDependenciesScript(settings).getOrElse { err ->
+                _setupState.value = _setupState.value.copy(isInstalling = false, installStep = null, installProgressFraction = null, installError = err.message)
+                return Result.failure(err)
+            }
+            val res = runShell(script, settings, timeoutMs = 180_000L)
+            if (res.isSuccess && res.stdout.contains("DEPS_OK")) {
+                _setupState.value = _setupState.value.copy(
+                    installStep = "Re-checking environment…",
+                    installProgressFraction = 0.85f,
+                    installOutput = "Dependencies installed. Verifying environment…"
+                )
+                logger?.info("setup_deps", "Installed npm dependencies in ${settings.installDir}")
+                runSetupDiagnostics(settings)
+                _setupState.value = _setupState.value.copy(
+                    isInstalling = false,
+                    installStep = null,
+                    installProgressFraction = null,
+                    installOutput = "Dependencies installed without overwriting existing files or configs."
+                )
+                Result.success(res.stdout)
+            } else {
+                val msg = when {
+                    res.isBackgroundRestricted -> "Android blocked automatic execution in Termux. Run npm install manually in Termux."
+                    res.stdout.contains("ERR_NO_DIR") -> "FreeLLMAPI directory (${settings.installDir}) not found."
+                    res.stdout.contains("ERR_NO_PKG") -> "package.json not found in ${settings.installDir}."
+                    res.stdout.contains("ERR_NO_NPM") -> "Install Node.js LTS first: pkg install -y nodejs-lts"
+                    else -> res.combinedError ?: "npm install failed."
+                }
+                _setupState.value = _setupState.value.copy(
+                    isInstalling = false,
+                    installStep = null,
+                    installProgressFraction = null,
+                    installError = msg,
+                    installRestrictedFallback = res.isBackgroundRestricted,
+                    installOutput = res.stdout.takeLast(500).ifBlank { null }
+                )
+                logger?.error("setup_deps", msg, res.exitCode)
+                Result.failure(if (res.isBackgroundRestricted) BackgroundRestrictedException(msg) else IllegalStateException(msg))
+            }
+        } finally {
+            _setupState.value = _setupState.value.copy(isInstalling = false)
+        }
+    }
+
+    /**
+     * Guided, non-destructive installation of official upstream FreeLLMAPI:
+     * 1) Installs missing Termux runtime packages (if any).
+     * 2) Clones upstream repository (refuses to overwrite any existing path) & runs npm install.
+     * 3) Re-runs full diagnostics to verify installation files and scripts.
+     * 4) Starts the server and verifies real Dashboard & API connectivity before reporting success.
+     */
     suspend fun installFreeLlmApi(settings: AppSettings): Result<String> {
         if (_setupState.value.isInstalling) {
             return Result.failure(IllegalStateException("Installation already running."))
         }
-        _setupState.value = _setupState.value.copy(isInstalling = true, installError = null, installOutput = "Cloning upstream repository and installing dependencies…")
+        _setupState.value = _setupState.value.copy(
+            isInstalling = true,
+            installError = null,
+            installRestrictedFallback = false,
+            installVerified = false,
+            installStep = "Step 1/4: Checking prerequisites…",
+            installProgressFraction = 0.15f,
+            installOutput = "Preparing safe installation (existing files will never be overwritten)."
+        )
         return try {
+            val missingPkgs = _setupState.value.missingTermuxPackages
+                .filter { it in TermuxScripts.ALLOWED_TERMUX_PACKAGES }
+            if (missingPkgs.isNotEmpty()) {
+                _setupState.value = _setupState.value.copy(
+                    installStep = "Step 1/4: Installing ${missingPkgs.joinToString(", ")}…",
+                    installProgressFraction = 0.25f,
+                    installOutput = "Running pkg install -y ${missingPkgs.joinToString(" ")}…"
+                )
+                val pkgScript = TermuxScripts.buildInstallPackagesScript(missingPkgs).getOrElse { err ->
+                    _setupState.value = _setupState.value.copy(isInstalling = false, installStep = null, installProgressFraction = null, installError = err.message)
+                    return Result.failure(err)
+                }
+                val pkgRes = runShell(pkgScript, settings, timeoutMs = 180_000L)
+                if (!pkgRes.isSuccess || !pkgRes.stdout.contains("PKGS_OK")) {
+                    val msg = if (pkgRes.isBackgroundRestricted) {
+                        "Android blocked automatic Termux execution. Complete setup manually in Termux."
+                    } else {
+                        pkgRes.combinedError ?: "Failed to install required Termux packages."
+                    }
+                    _setupState.value = _setupState.value.copy(
+                        isInstalling = false,
+                        installStep = null,
+                        installProgressFraction = null,
+                        installError = msg,
+                        installRestrictedFallback = pkgRes.isBackgroundRestricted,
+                        installOutput = pkgRes.stdout.takeLast(500).ifBlank { null }
+                    )
+                    logger?.error("install", msg, pkgRes.exitCode)
+                    return Result.failure(if (pkgRes.isBackgroundRestricted) BackgroundRestrictedException(msg) else IllegalStateException(msg))
+                }
+            }
+
+            _setupState.value = _setupState.value.copy(
+                installStep = "Step 2/4: Cloning FreeLLMAPI & installing dependencies…",
+                installProgressFraction = 0.50f,
+                installOutput = "Cloning https://github.com/tashfeenahmed/freellmapi into ${settings.installDir} and running npm install…"
+            )
             val script = TermuxScripts.buildInstallScript(settings).getOrElse { err ->
-                _setupState.value = _setupState.value.copy(isInstalling = false, installError = err.message)
+                _setupState.value = _setupState.value.copy(isInstalling = false, installStep = null, installProgressFraction = null, installError = err.message)
                 return Result.failure(err)
             }
             val res = runShell(script, settings, timeoutMs = 180_000L)
-            if (res.isSuccess && res.stdout.contains("INSTALL_OK")) {
-                _setupState.value = _setupState.value.copy(
-                    isInstalling = false,
-                    installOutput = "FreeLLMAPI installed successfully. Re-running checks…"
-                )
-                logger?.info("install", "Installed FreeLLMAPI at ${settings.installDir}")
-                runSetupDiagnostics(settings)
-                Result.success(res.stdout)
-            } else {
+            if (!res.isSuccess || !res.stdout.contains("INSTALL_OK")) {
                 val msg = when {
-                    res.stdout.contains("ALREADY_EXISTS") -> "Directory ${settings.installDir} already exists; refusing to overwrite."
+                    res.isBackgroundRestricted -> "Android blocked automatic Termux execution. Run the manual clone & npm install commands in Termux."
+                    res.stdout.contains("ALREADY_EXISTS") -> "Path ${settings.installDir} already exists; refusing to overwrite existing data, credentials, or configs."
                     res.stdout.contains("ERR_NO_GIT") -> "Install git first: pkg install -y git"
                     res.stdout.contains("ERR_NO_NPM") -> "Install Node.js LTS first: pkg install -y nodejs-lts"
                     else -> res.combinedError ?: "Installation failed."
                 }
-                _setupState.value = _setupState.value.copy(isInstalling = false, installError = msg, installOutput = res.stdout.takeLast(500))
+                _setupState.value = _setupState.value.copy(
+                    isInstalling = false,
+                    installStep = null,
+                    installProgressFraction = null,
+                    installError = msg,
+                    installRestrictedFallback = res.isBackgroundRestricted,
+                    installOutput = res.stdout.takeLast(500).ifBlank { null }
+                )
                 logger?.error("install", msg, res.exitCode)
-                Result.failure(IllegalStateException(msg))
+                return Result.failure(if (res.isBackgroundRestricted) BackgroundRestrictedException(msg) else IllegalStateException(msg))
+            }
+
+            logger?.info("install", "Installed FreeLLMAPI at ${settings.installDir}; verifying files and connectivity…")
+            _setupState.value = _setupState.value.copy(
+                installStep = "Step 3/4: Verifying installed files & scripts…",
+                installProgressFraction = 0.75f,
+                installOutput = "Running environment checks…"
+            )
+            runSetupDiagnostics(settings)
+
+            if (!_setupState.value.allCorePassed) {
+                val msg = "Files installed, but some checks still need attention: ${_setupState.value.missingComponentLabels.joinToString(", ")}."
+                _setupState.value = _setupState.value.copy(
+                    isInstalling = false,
+                    installStep = null,
+                    installProgressFraction = null,
+                    installError = msg
+                )
+                return Result.failure(IllegalStateException(msg))
+            }
+
+            _setupState.value = _setupState.value.copy(
+                installStep = "Step 4/4: Starting server & verifying connectivity…",
+                installProgressFraction = 0.90f,
+                installOutput = "Launching FreeLLMAPI and probing Dashboard & API endpoints…"
+            )
+            val startRes = startServer(settings)
+            runSetupDiagnostics(settings)
+            return if (startRes.isSuccess) {
+                _setupState.value = _setupState.value.copy(
+                    isInstalling = false,
+                    installStep = null,
+                    installProgressFraction = 1.0f,
+                    installVerified = true,
+                    installError = null,
+                    installOutput = "Installation and live Dashboard/API connectivity verified."
+                )
+                logger?.info("install", "FreeLLMAPI installation and server connectivity verified.")
+                Result.success(res.stdout)
+            } else {
+                val err = startRes.exceptionOrNull()
+                val msg = "FreeLLMAPI was installed, but server startup could not be verified yet: ${err?.message ?: "Check logs."}"
+                _setupState.value = _setupState.value.copy(
+                    isInstalling = false,
+                    installStep = null,
+                    installProgressFraction = null,
+                    installVerified = false,
+                    installRestrictedFallback = err is BackgroundRestrictedException,
+                    installError = msg
+                )
+                logger?.warn("install", msg)
+                Result.failure(err ?: IllegalStateException(msg))
             }
         } finally {
             _setupState.value = _setupState.value.copy(isInstalling = false)

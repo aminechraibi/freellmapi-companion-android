@@ -286,11 +286,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun openSetupWizard() {
+        _events.tryEmit(UiEvent.OpenSetupWizard)
+    }
+
+    fun installMissingTermuxPackages() {
+        viewModelScope.launch {
+            val res = serverRepo.installMissingTermuxPackages(settings.value)
+            res.onSuccess {
+                _events.tryEmit(UiEvent.ShowMessage("Termux packages installed and verified."))
+            }.onFailure { err ->
+                _events.tryEmit(UiEvent.ShowMessage(err.message ?: "Package installation failed."))
+            }
+        }
+    }
+
+    fun installDependencies() {
+        viewModelScope.launch {
+            val res = serverRepo.installDependencies(settings.value)
+            res.onSuccess {
+                _events.tryEmit(UiEvent.ShowMessage("Dependencies installed and verified."))
+            }.onFailure { err ->
+                _events.tryEmit(UiEvent.ShowMessage(err.message ?: "Dependency installation failed."))
+            }
+        }
+    }
+
     fun installFreeLlmApi() {
         viewModelScope.launch {
             val res = serverRepo.installFreeLlmApi(settings.value)
             res.onSuccess {
-                _events.tryEmit(UiEvent.ShowMessage("FreeLLMAPI installed."))
+                _events.tryEmit(UiEvent.ShowMessage("FreeLLMAPI installed and verified online."))
             }.onFailure { err ->
                 _events.tryEmit(UiEvent.ShowMessage(err.message ?: "Installation failed."))
             }

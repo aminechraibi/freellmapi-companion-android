@@ -177,10 +177,14 @@ fun FreeLLMApp(viewModel: MainViewModel) {
                     when (overlay) {
                         OverlayScreen.SETUP_WIZARD -> SetupWizardScreen(
                             state = setupState,
+                            installDir = settings.installDir,
                             onRunChecks = viewModel::runSetupChecks,
                             onRequestPermission = { permissionLauncher.launch(TermuxGateway.TERMUX_PERMISSION) },
                             onOpenTermux = viewModel::openTermux,
+                            onOpenUrl = { viewModel.openExternalUrl(it) },
                             onCopyCommand = { viewModel.copyToClipboard("command", it) },
+                            onInstallMissingPackages = viewModel::installMissingTermuxPackages,
+                            onInstallDependencies = viewModel::installDependencies,
                             onInstallFreeLlmApi = viewModel::installFreeLlmApi,
                             onFinish = {
                                 viewModel.markOnboardingCompleted()

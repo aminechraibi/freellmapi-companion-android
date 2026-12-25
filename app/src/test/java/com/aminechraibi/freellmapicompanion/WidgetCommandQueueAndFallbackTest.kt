@@ -237,4 +237,114 @@ class WidgetCommandQueueAndFallbackTest {
         assertEquals(WidgetCommandWorker.CMD_START, store.readBackgroundFallbackCommand())
         assertTrue(store.readSnapshot().backgroundRestricted)
     }
+
+    @Test
+    fun `rollback removes failed-to-schedule command so retry is never deduplicated`() {
+        val prefs = context.getSharedPreferences("test_widget_queue", Context.MODE_PRIVATE)
+        val queue = WidgetCommandQueue(prefs)
+        val first = queue.enqueue(WidgetCommandWorker.CMD_START) as EnqueueOutcome.Enqueued
+        assertTrue(queue.rollback(first.id))
+        assertTrue(queue.snapshotPending().isEmpty())
+
+        // Retry MUST be enqueued cleanly instead of being deduplicated
+        val retry = queue.enqueue(WidgetCommandWorker.CMD_START)
+        assertTrue(retry is EnqueueOutcome.Enqueued)
+    }
+
+    @Test
+    fun `refresh queued ahead of lifecycle command is superseded`() {
+        val queue = WidgetCommandQueue()
+        queue.enqueue(WidgetCommandWorker.CMD_REFRESH)
+        queue.enqueue(WidgetCommandWorker.CMD_STOP)
+
+        val polled = queue.pollNext()
+        assertEquals(WidgetCommandWorker.CMD_STOP, polled?.command)
+        assertEquals(listOf(WidgetCommandWorker.CMD_REFRESH), polled?.supersededCommands)
+    }
+
+    @Test
+    fun `process death clears stale active lock and preserves pending commands`() {
+        val prefs = context.getSharedPreferences("test_widget_queue", Context.MODE_PRIVATE)
+        val beforeDeath = WidgetCommandQueue(prefs)
+        beforeDeath.enqueue(WidgetCommandWorker.CMD_START)
+        beforeDeath.pollNext() // Start is now persisted as active
+        beforeDeath.enqueue(WidgetCommandWorker.CMD_STOP) // Pending in prefs
+
+        // Simulate new process instance loading from SharedPreferences without finishActive()
+        val afterRestart = WidgetCommandQueue(prefs)
+        assertNull(afterRestart.currentActive())
+        assertEquals(WidgetCommandWorker.CMD_START, afterRestart.consumeRecoveredInterruptedCommand())
+        assertNull(afterRestart.consumeRecoveredInterruptedCommand())
+        assertEquals(listOf(WidgetCommandWorker.CMD_STOP), afterRestart.snapshotPending())
+    }
+
+    @Test
+    fun `legacy plain string queue tokens still reload safely`() {
+        val prefs = context.getSharedPreferences("test_widget_queue", Context.MODE_PRIVATE)
+        prefs.edit().putString("pending_widget_commands", "refresh,stop").commit()
+
+        val reloaded = WidgetCommandQueue(prefs)
+        assertEquals(
+            listOf(WidgetCommandWorker.CMD_REFRESH, WidgetCommandWorker.CMD_STOP),
+            reloaded.snapshotPending()
+        )
+    }
+
+    @Test
+    fun `flood eviction prefers dropping refresh and reports dropped command`() {
+        val queue = WidgetCommandQueue(maxQueueSize = 3)
+        queue.enqueue(WidgetCommandWorker.CMD_START)
+        queue.enqueue(WidgetCommandWorker.CMD_REFRESH)
+        queue.enqueue(WidgetCommandWorker.CMD_STOP)
+
+        val fourth = queue.enqueue(WidgetCommandWorker.CMD_RESTART) as EnqueueOutcome.Enqueued
+        assertEquals(WidgetCommandWorker.CMD_REFRESH, fourth.droppedCommand)
+        assertEquals(
+            listOf(WidgetCommandWorker.CMD_START, WidgetCommandWorker.CMD_STOP, WidgetCommandWorker.CMD_RESTART),
+            queue.snapshotPending()
+        )
+    }
+
+    @Test
+    fun `drainQueue supersedes start ahead of stop and returns null when empty`() = runTest {
+        val executedScripts = mutableListOf<String>()
+        val fakeTermux = object : TermuxGateway {
+            override fun isTermuxInstalled() = true
+            override fun hasRunCommandPermission() = true
+            override fun openTermuxApp() = true
+            override suspend fun execute(
+                executablePath: String,
+                arguments: Array<String>,
+                workingDirectory: String?,
+                background: Boolean,
+                timeoutMs: Long
+            ): TermuxCommandResult {
+                val script = arguments.lastOrNull().orEmpty()
+                executedScripts.add(script)
+                return TermuxCommandResult(
+                    stdout = "DIR_EXISTS=true\nTMUX_INSTALLED=true\nSESSION_ALIVE=false\nALREADY_STOPPED",
+                    exitCode = 0
+                )
+            }
+        }
+        val offlineHttp = object : GatewayHttpClient {
+            override suspend fun checkDashboard(host: String, port: Int) = EndpointHealth(EndpointStatus.OFFLINE)
+            override suspend fun checkApi(host: String, port: Int) = EndpointHealth(EndpointStatus.OFFLINE)
+            override suspend fun fetchUpstreamReleaseInfo() = Result.success(UpstreamReleaseInfo())
+        }
+        val repo = ServerRepository(fakeTermux, offlineHttp, null, { null }, delayFn = {})
+        val queue = WidgetCommandQueue()
+        queue.enqueue(WidgetCommandWorker.CMD_START)
+        queue.enqueue(WidgetCommandWorker.CMD_STOP)
+
+        val outcome = WidgetCommandWorker.drainQueue(queue, repo) { AppSettings() }
+        assertNotNull(outcome)
+        assertEquals(WidgetCommandWorker.CMD_STOP, outcome?.command)
+        assertEquals(listOf(WidgetCommandWorker.CMD_START), outcome?.supersededCommands)
+        assertEquals(1, outcome?.drainedCount)
+        assertFalse(executedScripts.any { it.contains("tmux new-session") })
+
+        // Subsequent drain sees an empty queue and returns null instead of resurrecting Start
+        assertNull(WidgetCommandWorker.drainQueue(queue, repo) { AppSettings() })
+    }
 }
