@@ -2,18 +2,24 @@
 
 All notable changes to **FreeLLMAPI Companion** are documented in this file.
 
+## [1.0.1] - 2026-12-25
+
+### Fixed
+- **Termux result normalization:** Properly treat Termux's `Activity.RESULT_OK` (`-1`) as no internal error and strictly require an explicit `exitCode == 0` (missing exit codes are no longer treated as success).
+- **One-shot PendingIntents & cleanup:** Use `FLAG_ONE_SHOT` with unique explicit reply URIs and cancel both the `PendingIntent` and pending deferred result on timeout, cancellation, and dispatch failure.
+- **Release & CI signing:** Read `KEY_ALIAS` from the environment with AI Studio's `"upload"` fallback; allow clean GitHub runners to build debug APKs without local AI Studio keystores.
+- **Lifecycle-safe widget commands:** Route Start/Stop/Restart/Toggle/Refresh widget actions through WorkManager (`WidgetCommandWorker`) instead of long-running Glance `ActionCallback`s, and use native `actionStartActivity()` for opening the dashboard.
+- **Fresh toggle state:** Refresh actual server status before executing Start/Stop toggles to prevent acting on stale widget state.
+- **Graceful shutdown tree:** Recursively terminate all child and grandchild processes strictly inside the managed `tmux` session's pane PID tree without touching unrelated Termux processes.
+- **Localhost & LAN verification:** Use `localhost` (instead of `127.0.0.1`) consistently in widgets and previews, and actively detect localhost-only vs LAN-exposed bindings.
+- **Update safety:** Abort upstream updates immediately if graceful server shutdown fails; keep `restartServer` exiting early if the `tmux` session dies.
+- **Repository cleanup:** Migrated Android `namespace` to `com.aminechraibi.freellmapicompanion`, removed unused KSP/Secrets/Google Services plugins and commented template dependencies, and switched hardcoded version strings to `BuildConfig.VERSION_NAME`.
+
+### CI & Releases
+- Added explicit Android SDK API 37 setup in GitHub Actions CI & release workflows.
+- Added monotonic `versionCode` validation against previous tags, `apksigner` verification before publishing, and safe retries for incomplete/draft releases.
+
 ## [1.0.0] - 2026-12-25
 
 ### Added
-- Native Android companion app built with Kotlin, Jetpack Compose, Material 3, and Jetpack Glance.
-- Official Termux `RUN_COMMAND` integration using explicit `PendingIntent` replies to a non-exported `BroadcastReceiver`.
-- Strict input validation (`CommandValidator`) for Termux paths, `tmux` session names, ports, and `npm run` commands.
-- Explicit server state machine distinguishing Running, Partially Available, Auth Required (`401/403`), Provider Issue (`5xx`), Stale tmux sessions, Stopped, Permission Required, Termux Unavailable, and Not Installed.
-- Dynamic Wi-Fi / LAN IPv4 detection with explicit LAN security consent dialog.
-- Responsive Jetpack Glance widgets: Compact `2×1`, Standard `4×2`, Extended `4×3`, and five `1×1` quick-action tiles with full theme, accent, opacity, corner radius, density, and visibility customization.
-- 11-step interactive Setup Wizard with copyable manual commands and opt-in FreeLLMAPI installation.
-- Optional upstream FreeLLMAPI update manager with local modification guard and recovery hints.
-- Redacted, deduplicated, 500 KB size-capped diagnostic ring buffer and on-demand `tmux` output viewer.
-- Optional WorkManager periodic status checks (disabled by default; manual/event-driven).
-- Unit tests and Robolectric tests covering validation, logging, state machine, concurrency, Termux intents, widget persistence, and HTTP host filtering.
-- GitHub Actions CI and automated signed release workflows.
+- Initial release with native Compose UI, official Termux `RUN_COMMAND` integration, explicit lifecycle state machine, dynamic LAN mode, Glance widgets, 11-step setup wizard, upstream update manager, 500 KB redacted diagnostic logs, unit & Robolectric tests, and GitHub Actions workflows.

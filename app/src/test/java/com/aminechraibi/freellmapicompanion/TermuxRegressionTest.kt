@@ -1,0 +1,127 @@
+package com.aminechraibi.freellmapicompanion
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import androidx.test.core.app.ApplicationProvider
+import com.aminechraibi.freellmapicompanion.data.model.AppSettings
+import com.aminechraibi.freellmapicompanion.termux.RealTermuxGateway
+import com.aminechraibi.freellmapicompanion.termux.TermuxCommandResult
+import com.aminechraibi.freellmapicompanion.termux.TermuxResultBus
+import com.aminechraibi.freellmapicompanion.termux.TermuxResultReceiver
+import com.aminechraibi.freellmapicompanion.termux.TermuxScripts
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class TermuxRegressionTest {
+
+    @Test
+    fun `version metadata is bumped to 1_0_1 and code 2`() {
+        assertEquals("1.0.1", BuildConfig.VERSION_NAME)
+        assertEquals(2, BuildConfig.VERSION_CODE)
+        assertEquals("com.aminechraibi.freellmapicompanion", BuildConfig.APPLICATION_ID)
+    }
+
+    @Test
+    fun `Termux RESULT_OK (-1) with exitCode 0 is normalized as success`() {
+        val bundle = Bundle().apply {
+            putInt(TermuxCommandResult.KEY_ERR, Activity.RESULT_OK)
+            putInt(TermuxCommandResult.KEY_EXIT_CODE, 0)
+            putString(TermuxCommandResult.KEY_STDOUT, "STARTED")
+        }
+        val result = TermuxCommandResult.fromBundle(bundle)
+        assertTrue(result.isSuccess)
+        assertFalse(result.hasInternalError)
+        assertEquals(0, result.errorCode)
+        assertEquals(Activity.RESULT_OK, result.rawErrorCode)
+    }
+
+    @Test
+    fun `missing exitCode is NEVER treated as success even with RESULT_OK`() {
+        val bundle = Bundle().apply {
+            putInt(TermuxCommandResult.KEY_ERR, Activity.RESULT_OK)
+            putString(TermuxCommandResult.KEY_STDOUT, "partial output")
+        }
+        val result = TermuxCommandResult.fromBundle(bundle)
+        assertFalse(result.isSuccess)
+        assertTrue(result.combinedError.orEmpty().contains("exit code", ignoreCase = true))
+    }
+
+    @Test
+    fun `positive Termux internal error code marks failure`() {
+        val bundle = Bundle().apply {
+            putInt(TermuxCommandResult.KEY_ERR, 1)
+            putString(TermuxCommandResult.KEY_ERRMSG, "Permission denied")
+            putInt(TermuxCommandResult.KEY_EXIT_CODE, 0)
+        }
+        val result = TermuxCommandResult.fromBundle(bundle)
+        assertFalse(result.isSuccess)
+        assertTrue(result.hasInternalError)
+        assertEquals("Permission denied", result.combinedError)
+    }
+
+    @Test
+    fun `receiver completes matching pending request and ignores unknown IDs`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val receiver = TermuxResultReceiver()
+        val deferred = TermuxResultBus.register("exec-123")
+
+        // Unknown execution ID must not complete exec-123
+        val strayIntent = Intent(context, TermuxResultReceiver::class.java).apply {
+            putExtra(TermuxResultReceiver.EXTRA_EXECUTION_ID, "unknown-999")
+            putExtra(
+                TermuxResultReceiver.TERMUX_EXTRA_RESULT_BUNDLE,
+                Bundle().apply {
+                    putInt(TermuxCommandResult.KEY_ERR, Activity.RESULT_OK)
+                    putInt(TermuxCommandResult.KEY_EXIT_CODE, 0)
+                }
+            )
+        }
+        receiver.onReceive(context, strayIntent)
+        assertFalse(deferred.isCompleted)
+
+        // Matching execution ID completes properly
+        val validIntent = RealTermuxGateway.buildReplyIntent(context, "exec-123").apply {
+            putExtra(
+                TermuxResultReceiver.TERMUX_EXTRA_RESULT_BUNDLE,
+                Bundle().apply {
+                    putInt(TermuxCommandResult.KEY_ERR, Activity.RESULT_OK)
+                    putInt(TermuxCommandResult.KEY_EXIT_CODE, 0)
+                    putString(TermuxCommandResult.KEY_STDOUT, "OK")
+                }
+            )
+        }
+        receiver.onReceive(context, validIntent)
+        assertTrue(deferred.isCompleted)
+        assertTrue(deferred.getCompleted().isSuccess)
+    }
+
+    @Test
+    fun `reply intents use unique explicit URIs per execution`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val a = RealTermuxGateway.buildReplyIntent(context, "id-alpha")
+        val b = RealTermuxGateway.buildReplyIntent(context, "id-beta")
+
+        assertNotEquals(a.data, b.data)
+        assertEquals(context.packageName, a.`package`)
+        assertEquals(TermuxResultReceiver::class.java.name, a.component?.className)
+    }
+
+    @Test
+    fun `stop script uses recursive descendant cleanup and never calls pkill node`() {
+        val script = TermuxScripts.buildStopScript(AppSettings()).getOrThrow()
+        assertTrue(script.contains("collect_descendants"))
+        assertTrue(script.contains("list-panes -s"))
+        assertFalse(script.contains("pkill node"))
+        assertFalse(script.contains("killall node"))
+    }
+}

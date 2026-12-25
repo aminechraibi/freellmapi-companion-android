@@ -66,8 +66,9 @@ Enabling LAN mode runs your configured LAN startup command (default `npm run dev
 
 ## Troubleshooting
 
-- **Permission Required / Timeout:** Confirm `allow-external-apps=true` in `~/.termux/termux.properties`, run `termux-reload-settings`, and grant the permission in Android App Info.
-- **Samsung One UI background kills:** Set both **Termux** and **FreeLLMAPI Companion** to **Unrestricted** battery usage.
+- **Permission Required / Timeout:** Confirm `allow-external-apps=true` in `~/.termux/termux.properties`, run `termux-reload-settings`, and grant the `RUN_COMMAND` permission in Android App Info.
+- **Background widget restrictions (Android 12–17 / Samsung One UI):** Widget actions are executed via WorkManager (`WidgetCommandWorker`) outside the BroadcastReceiver window. If Android blocks starting Termux from the background, set both **Termux** and **FreeLLMAPI Companion** to **Unrestricted** battery usage, or open the app to run the action in the foreground.
+- **Local mode warning about LAN exposure:** The app actively checks whether the API is reachable on your Wi-Fi IPv4 address even when **Local only** is selected. Verify your backend startup script binds to `localhost` when you do not want LAN access.
 - **Widgets not pinning automatically:** Long-press your home screen → **Widgets** → **FreeLLMAPI Companion**.
 
 ## Limitations
@@ -75,11 +76,11 @@ Enabling LAN mode runs your configured LAN startup command (default `npm run dev
 - Requires Termux installed from a compatible source (F-Droid / GitHub).
 - Android WorkManager enforces a 15-minute minimum for periodic background checks; second-by-second live polling is intentionally not used to protect battery life.
 - Automatic idle shutdown is disabled by default because upstream FreeLLMAPI does not expose a guaranteed active-stream telemetry endpoint across all versions.
-- Local cleartext HTTP is limited at runtime to loopback and RFC-1918 private LAN addresses.
+- Local cleartext HTTP is limited at runtime to loopback (`localhost`, `127.0.0.1`, `::1`) and RFC-1918 private LAN addresses.
 
 ## Automated Releases
 
-See `.github/workflows/release.yml`. To publish signed APKs on version bumps, add these repository secrets:
+See `.github/workflows/release.yml`. Releases validate monotonically increasing `versionCode`, run tests & lint, build with R8 shrinking, verify signatures using `apksigner`, attach SHA-256 checksums, and safely retry incomplete/draft releases without duplicating tags. Add these repository secrets:
 - `ANDROID_KEYSTORE_BASE64`
 - `ANDROID_KEYSTORE_PASSWORD`
 - `ANDROID_KEY_ALIAS`
