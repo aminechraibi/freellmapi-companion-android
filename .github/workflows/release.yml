@@ -365,6 +365,12 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Checkout emulator smoke test script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/emulator-smoke-test.sh
+          sparse-checkout-cone-mode: false
+
       - name: Download signed release APK
         uses: actions/download-artifact@v4
         with:
@@ -383,9 +389,14 @@ jobs:
           name: android-test-${{ needs.build-and-verify.outputs.tag }}
           path: ci-android-test-apk
 
-      - name: Verify APK checksum before smoke test
+      - name: Verify APK checksum and test script
         run: |
           (cd release-assets && sha256sum -c "${{ needs.build-and-verify.outputs.expected_sha }}")
+          if [ ! -f scripts/emulator-smoke-test.sh ]; then
+            echo "::error::scripts/emulator-smoke-test.sh is missing after checkout."
+            exit 1
+          fi
+          chmod +x scripts/emulator-smoke-test.sh
 
       - name: Enable KVM group permissions
         run: |
@@ -406,50 +417,16 @@ jobs:
           profile: pixel_6
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           disable-animations: true
-          script: |
-            set -e
-            PKG="com.aminechraibi.freellmapicompanion"
-            APK_PATH="release-assets/${{ needs.build-and-verify.outputs.expected_apk }}"
-            adb shell input keyevent 82 || true
+          script: bash ./scripts/emulator-smoke-test.sh --release-apk "release-assets/${{ needs.build-and-verify.outputs.expected_apk }}" --debug-dir ci-debug-apk --test-dir ci-android-test-apk --log-dir emulator-logs
 
-            echo "=== 1. Cold-start smoke test on exact signed release APK ==="
-            adb logcat -c
-            adb install -r "$APK_PATH"
-            adb shell am start -W -n "${PKG}/.MainActivity"
-            sleep 6
-            PID=$(adb shell pidof "$PKG" | tr -d '\r' || true)
-            LOGCAT=$(adb logcat -d -b crash -b main)
-            if printf '%s\n' "$LOGCAT" | grep -Eq "FATAL EXCEPTION|NoSuchMethodException|WorkDatabase_Impl|InitializationProvider|Unable to get provider"; then
-              echo "::error::Fatal startup crash detected in signed release APK! Aborting publish."
-              printf '%s\n' "$LOGCAT" | grep -C 10 -E "FATAL EXCEPTION|NoSuchMethodException|WorkDatabase_Impl|InitializationProvider|Unable to get provider" || true
-              exit 1
-            fi
-            if [ -z "$PID" ]; then
-              echo "::error::Signed release APK process ${PKG} is not running 6 seconds after cold start! Aborting publish."
-              printf '%s\n' "$LOGCAT" | tail -n 120
-              exit 1
-            fi
-            echo "Signed release APK cold-start smoke test passed (PID=${PID})."
-
-            echo "=== 2. Execute instrumentation tests (WorkManager, Room, MainActivity, Queue) ==="
-            adb uninstall "$PKG" || true
-            DEBUG_APK=$(ls ci-debug-apk/*.apk | head -n1)
-            TEST_APK=$(ls ci-android-test-apk/*.apk | head -n1)
-            adb install -r "$DEBUG_APK"
-            adb install -r "$TEST_APK"
-            adb logcat -c
-            INST_OUT=$(adb shell am instrument -w -e class "${PKG}.ReleaseStartupInstrumentedTest,${PKG}.ExampleInstrumentedTest" "${PKG}.test/androidx.test.runner.AndroidJUnitRunner" 2>&1)
-            printf '%s\n' "$INST_OUT"
-            if printf '%s\n' "$INST_OUT" | grep -Eq "FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed"; then
-              echo "::error::Instrumentation tests failed! Aborting publish."
-              adb logcat -d -b crash -b main | tail -n 120
-              exit 1
-            fi
-            if ! printf '%s\n' "$INST_OUT" | grep -q "OK ("; then
-              echo "::error::Instrumentation runner did not report OK! Aborting publish."
-              exit 1
-            fi
-            echo "Instrumentation tests passed."
+      - name: Upload emulator diagnostic logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-emulator-logs-${{ needs.build-and-verify.outputs.tag }}
+          path: emulator-logs/
+          if-no-files-found: warn
+          retention-days: 14
 
   publish:
     needs: [ build-and-verify, emulator-smoke-test ]
