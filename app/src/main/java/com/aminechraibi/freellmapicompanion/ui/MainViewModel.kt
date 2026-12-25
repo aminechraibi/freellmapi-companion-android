@@ -186,6 +186,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun confirmNetworkModeRestart(mode: NetworkMode, consented: Boolean) {
+        viewModelScope.launch {
+            val previous = settingsRepo.getSettings()
+            val target = previous.copy(
+                networkMode = mode,
+                lanExposureConsented = previous.lanExposureConsented || consented
+            )
+            val res = serverRepo.restartForNetworkMode(
+                previousSettings = previous,
+                targetSettings = target,
+                onVerified = {
+                    settingsRepo.updateSettings { current ->
+                        current.copy(
+                            networkMode = mode,
+                            lanExposureConsented = current.lanExposureConsented || consented
+                        )
+                    }
+                }
+            )
+            res.onSuccess {
+                WidgetFallbackNotifier.clearFallback(getApplication())
+                _events.tryEmit(UiEvent.ShowMessage("Restarted and switched to ${mode.label}."))
+            }.onFailure { err ->
+                val detail = err.message ?: "Restart failed."
+                _events.tryEmit(
+                    UiEvent.ShowMessage(
+                        "Could not switch to ${mode.label}: $detail Retained ${previous.networkMode.label}."
+                    )
+                )
+            }
+        }
+    }
+
     fun openDashboard() {
         val url = snapshot.value.activeDashboardUrl
         openExternalUrl(url, "Could not open dashboard at $url")

@@ -49,7 +49,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,10 +91,14 @@ fun OverviewScreen(
     onCopyUrl: (label: String, url: String) -> Unit,
     onShareConnection: () -> Unit,
     onSelectNetworkMode: (NetworkMode, Boolean) -> Unit,
+    onConfirmNetworkModeRestart: (NetworkMode, Boolean) -> Unit,
     onCorrectiveAction: (CorrectiveAction) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var showLanConsentDialog by remember { mutableStateOf(false) }
+    val isServerRunning = snapshot.state.isOnlineOrPartial || snapshot.tmuxSessionAlive == true
+    val isBusy = actionInFlight || snapshot.state.isTransitioning
+    var showLanConsentDialog by rememberSaveable { mutableStateOf(false) }
+    var pendingRestartModeName by rememberSaveable { mutableStateOf<String?>(null) }
 
     if (showLanConsentDialog) {
         AlertDialog(
@@ -106,27 +110,96 @@ fun OverviewScreen(
                     tint = StatusAmber
                 )
             },
-            title = { Text("Enable LAN Access?") },
+            title = {
+                Text(if (isServerRunning) "Restart to Enable LAN Access?" else "Enable LAN Access?")
+            },
             text = {
+                val restartNote = if (isServerRunning) {
+                    "\n\nFreeLLMAPI is currently running and will restart to apply LAN access. " +
+                        "If you cancel, ${settings.networkMode.label} stays active. " +
+                        "App and widget status will update only after the restart is verified."
+                } else {
+                    ""
+                }
                 Text(
                     "LAN mode binds FreeLLMAPI using '${settings.lanStartCommand}' so devices on your local Wi-Fi network can reach it.\n\n" +
                         "Warning: FreeLLMAPI endpoints may not enforce authentication by default on your local network. " +
-                        "Only enable this on trusted private Wi-Fi networks."
+                        "Only enable this on trusted private Wi-Fi networks.$restartNote"
                 )
             },
             confirmButton = {
                 Button(
                     onClick = {
                         showLanConsentDialog = false
-                        onSelectNetworkMode(NetworkMode.LAN, true)
+                        if (isServerRunning) {
+                            onConfirmNetworkModeRestart(NetworkMode.LAN, true)
+                        } else {
+                            onSelectNetworkMode(NetworkMode.LAN, true)
+                        }
                     },
                     modifier = Modifier.testTag("confirm_lan_consent_button")
                 ) {
-                    Text("Enable LAN")
+                    Text(if (isServerRunning) "Restart & Enable LAN" else "Enable LAN")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showLanConsentDialog = false }) {
+                TextButton(
+                    onClick = { showLanConsentDialog = false },
+                    modifier = Modifier.testTag("cancel_lan_consent_button")
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    val pendingRestartMode = pendingRestartModeName?.let { name ->
+        runCatching { NetworkMode.valueOf(name) }.getOrNull()
+    }
+    if (pendingRestartMode != null) {
+        val targetCommand = if (pendingRestartMode == NetworkMode.LAN) {
+            settings.lanStartCommand
+        } else {
+            settings.localStartCommand
+        }
+        val modeDetails = if (pendingRestartMode == NetworkMode.LAN) {
+            "FreeLLMAPI is currently running. Switching to LAN access will restart the server using '$targetCommand' so devices on your local Wi-Fi network can reach it."
+        } else {
+            "FreeLLMAPI is currently running. Switching to Local only will restart the server using '$targetCommand' to keep access on this device."
+        }
+        AlertDialog(
+            onDismissRequest = { pendingRestartModeName = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Outlined.RestartAlt,
+                    contentDescription = null,
+                    tint = if (pendingRestartMode == NetworkMode.LAN) StatusAmber else MaterialTheme.colorScheme.primary
+                )
+            },
+            title = { Text("Restart to apply ${pendingRestartMode.label}?") },
+            text = {
+                Text(
+                    "$modeDetails\n\n" +
+                        "If you cancel, ${settings.networkMode.label} stays active. " +
+                        "App and widget status will update only after the restart is verified."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingRestartModeName = null
+                        onConfirmNetworkModeRestart(pendingRestartMode, settings.lanExposureConsented)
+                    },
+                    modifier = Modifier.testTag("confirm_network_mode_restart_button")
+                ) {
+                    Text("Restart & Apply")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingRestartModeName = null },
+                    modifier = Modifier.testTag("cancel_network_mode_restart_button")
+                ) {
                     Text("Cancel")
                 }
             }
@@ -293,9 +366,13 @@ fun OverviewScreen(
                             NetworkMode.entries.forEachIndexed { index, mode ->
                                 SegmentedButton(
                                     selected = settings.networkMode == mode,
+                                    enabled = !isBusy,
                                     onClick = {
+                                        if (mode == settings.networkMode) return@SegmentedButton
                                         if (mode == NetworkMode.LAN && !settings.lanExposureConsented) {
                                             showLanConsentDialog = true
+                                        } else if (isServerRunning) {
+                                            pendingRestartModeName = mode.name
                                         } else {
                                             onSelectNetworkMode(mode, settings.lanExposureConsented)
                                         }

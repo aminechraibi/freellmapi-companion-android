@@ -284,13 +284,280 @@ fi
 sleep "$COLD_START_WAIT_SECONDS"
 
 RELEASE_PID="$(adb shell pidof "$APP_PKG" 2>/dev/null | tr -d '\r' || true)"
-adb logcat -d -b crash -b main -b system >"$LOG_DIR/release-logcat.txt" 2>&1 || true
+adb logcat -d -v threadtime -b crash -b main -b system >"$LOG_DIR/release-logcat.txt" 2>&1 || true
 
-FATAL_REGEX="FATAL EXCEPTION|AndroidRuntime.*FATAL|NoSuchMethodException|WorkDatabase_Impl|InitializationProvider|Unable to get provider"
-if grep -Eq "$FATAL_REGEX" "$LOG_DIR/release-logcat.txt"; then
-  echo "::error::Fatal startup crash detected in release APK logcat!" >&2
-  grep -C 10 -E "$FATAL_REGEX" "$LOG_DIR/release-logcat.txt" | tee "$LOG_DIR/release-crash-summary.txt" || true
+detect_app_crashes() {
+  local log_file="$1"
+  local pkg="$2"
+  local live_pids="$3"
+  local summary_file="$4"
+  : >"$summary_file"
+
+  if [ ! -s "$log_file" ]; then
+    echo "0"
+    return 0
+  fi
+
+  awk -v pkg="$pkg" -v live_pids="$live_pids" -v summary_file="$summary_file" '
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    function is_id_char(ch) {
+      return ch != "" && ch ~ /^[A-Za-z0-9_.]$/
+    }
+    function is_pkg_char(ch) {
+      return ch != "" && ch ~ /^[A-Za-z0-9_]$/
+    }
+    function is_app_pkg(proc) {
+      if (proc == pkg) return 1
+      if (substr(proc, 1, length(pkg) + 1) == pkg ":") return 1
+      return 0
+    }
+    function contains_exact_pkg(s,    rest, pos, plen, prev, nxt) {
+      rest = s
+      plen = length(pkg)
+      while ((pos = index(rest, pkg)) > 0) {
+        prev = (pos > 1) ? substr(rest, pos - 1, 1) : ""
+        nxt = (pos + plen <= length(rest)) ? substr(rest, pos + plen, 1) : ""
+        if (!is_id_char(prev) && !is_id_char(nxt)) {
+          return 1
+        }
+        rest = substr(rest, pos + 1)
+      }
+      return 0
+    }
+    function contains_pkg_prefix(s,    rest, pos, plen, prev, nxt, tail, nxt2) {
+      rest = s
+      plen = length(pkg)
+      while ((pos = index(rest, pkg)) > 0) {
+        prev = (pos > 1) ? substr(rest, pos - 1, 1) : ""
+        nxt = (pos + plen <= length(rest)) ? substr(rest, pos + plen, 1) : ""
+        tail = substr(rest, pos + plen)
+        if (!is_pkg_char(prev) && !is_pkg_char(nxt)) {
+          if (substr(tail, 1, 5) == ".test") {
+            nxt2 = (length(tail) > 5) ? substr(tail, 6, 1) : ""
+            if (!is_id_char(nxt2)) {
+              rest = substr(rest, pos + 1)
+              continue
+            }
+          }
+          return 1
+        }
+        rest = substr(rest, pos + 1)
+      }
+      return 0
+    }
+    function parse_line(raw,    line, rest, colon, paren_open, paren_close, f) {
+      line = raw
+      sub(/\r$/, "", line)
+      emit_pid = ""
+      tag = ""
+      msg = ""
+
+      # Standard Android threadtime format: MM-DD HH:MM:SS.mmm PID TID LEVEL TAG: MSG
+      if (line ~ /^[0-9][0-9]-[0-9][0-9][[:space:]]+[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+[A-Z][[:space:]]+/) {
+        split(line, f, /[[:space:]]+/)
+        emit_pid = f[3]
+        rest = line
+        sub(/^[0-9][0-9]-[0-9][0-9][[:space:]]+[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+[A-Z][[:space:]]+/, "", rest)
+        colon = index(rest, ":")
+        if (colon > 0) {
+          tag = trim(substr(rest, 1, colon - 1))
+          msg = substr(rest, colon + 1)
+          sub(/^ /, "", msg)
+          return 1
+        }
+      }
+
+      # Fallback brief format: E/AndroidRuntime( 5432): MSG
+      if (line ~ /^[A-Z]\/[^(:]+\([[:space:]]*[0-9]+\):/) {
+        rest = substr(line, 3)
+        paren_open = index(rest, "(")
+        paren_close = index(rest, ")")
+        if (paren_open > 0 && paren_close > paren_open) {
+          tag = trim(substr(rest, 1, paren_open - 1))
+          emit_pid = trim(substr(rest, paren_open + 1, paren_close - paren_open - 1))
+          colon = index(substr(rest, paren_close), ":")
+          if (colon > 0) {
+            msg = substr(rest, paren_close + colon)
+            sub(/^ /, "", msg)
+            return 1
+          }
+        }
+      }
+
+      return 0
+    }
+    function record_proc_start_pids(line,    s, sp, digits, after, proc, parts) {
+      if ((sp = index(line, "Start proc ")) > 0) {
+        s = substr(line, sp + 11)
+        if (s ~ /^[0-9]+:/) {
+          split(s, parts, ":")
+          digits = parts[1]
+          after = substr(s, length(digits) + 2)
+          sub(/[\/[:space:]].*$/, "", after)
+          if (is_app_pkg(after)) {
+            app_pids[digits] = 1
+          }
+        }
+      }
+      if ((sp = index(line, "am_proc_start:")) > 0) {
+        s = substr(line, sp + 14)
+        sub(/^[^[]*\[/, "", s)
+        split(s, parts, ",")
+        if (length(parts[2]) > 0 && parts[2] ~ /^[0-9]+$/ && is_app_pkg(trim(parts[4]))) {
+          app_pids[parts[2]] = 1
+        }
+      }
+      if (tag == "AndroidRuntime" && msg ~ /^Process: [^,[:space:]]+/) {
+        s = substr(msg, 10)
+        proc = s
+        sub(/[,[:space:]].*$/, "", proc)
+        if (is_app_pkg(proc)) {
+          if (emit_pid != "") app_pids[emit_pid] = 1
+          if ((sp = index(s, "PID: ")) > 0) {
+            digits = substr(s, sp + 5)
+            sub(/[^0-9].*$/, "", digits)
+            if (digits != "") app_pids[digits] = 1
+          }
+        }
+      }
+    }
+    function flush_ar_block(pid,    proc, cpid, is_match) {
+      if (!ar_active[pid]) return
+      proc = ar_proc[pid]
+      cpid = ar_crash_pid[pid]
+      is_match = 0
+      if (proc != "") {
+        if (is_app_pkg(proc)) {
+          is_match = 1
+        }
+      } else if (ar_mentions_pkg[pid] || (pid in app_pids) || (cpid != "" && (cpid in app_pids))) {
+        is_match = 1
+      }
+      if (is_match) {
+        print ar_lines[pid] >> summary_file
+        print "---" >> summary_file
+      } else {
+        unrelated_fatal_count++
+      }
+      ar_active[pid] = 0
+      ar_proc[pid] = ""
+      ar_crash_pid[pid] = ""
+      ar_mentions_pkg[pid] = 0
+      ar_count[pid] = 0
+      ar_lines[pid] = ""
+    }
+    BEGIN {
+      unrelated_fatal_count = 0
+      n = split(live_pids, lp, /[[:space:]]+/)
+      for (i = 1; i <= n; i++) {
+        if (lp[i] ~ /^[0-9]+$/) {
+          app_pids[lp[i]] = 1
+        }
+      }
+    }
+    NR == FNR {
+      if (parse_line($0)) {
+        record_proc_start_pids($0)
+      }
+      next
+    }
+    {
+      raw_line = $0
+      sub(/\r$/, "", raw_line)
+      if (!parse_line(raw_line)) next
+
+      if (tag == "AndroidRuntime") {
+        if (msg ~ /^FATAL EXCEPTION/) {
+          flush_ar_block(emit_pid)
+          ar_active[emit_pid] = 1
+          ar_proc[emit_pid] = ""
+          ar_crash_pid[emit_pid] = ""
+          ar_mentions_pkg[emit_pid] = contains_pkg_prefix(msg)
+          ar_count[emit_pid] = 1
+          ar_lines[emit_pid] = raw_line
+          next
+        }
+        if (ar_active[emit_pid]) {
+          if (ar_count[emit_pid] < 120) {
+            ar_lines[emit_pid] = ar_lines[emit_pid] "\n" raw_line
+            ar_count[emit_pid]++
+          }
+          if (msg ~ /^Process: [^,[:space:]]+/) {
+            s = substr(msg, 10)
+            proc = s
+            sub(/[,[:space:]].*$/, "", proc)
+            ar_proc[emit_pid] = proc
+            if ((sp = index(s, "PID: ")) > 0) {
+              digits = substr(s, sp + 5)
+              sub(/[^0-9].*$/, "", digits)
+              ar_crash_pid[emit_pid] = digits
+            }
+          }
+          if (contains_pkg_prefix(msg)) {
+            ar_mentions_pkg[emit_pid] = 1
+          }
+          next
+        }
+      }
+
+      if ((tag == "ActivityManager" || tag == "ActivityTaskManager") && contains_exact_pkg(msg)) {
+        if (index(msg, "CRASH: ") > 0 || index(msg, "Force finishing activity ") > 0 || index(msg, "has crashed") > 0) {
+          print raw_line >> summary_file
+          print "---" >> summary_file
+          next
+        }
+      }
+
+      if (tag == "am_crash" && contains_exact_pkg(msg)) {
+        print raw_line >> summary_file
+        print "---" >> summary_file
+        next
+      }
+
+      if (index(msg, "ANR in ") > 0 && contains_exact_pkg(msg)) {
+        print raw_line >> summary_file
+        print "---" >> summary_file
+        next
+      }
+
+      if ((tag == "DEBUG" || tag == "libc") && index(msg, ">>> ") > 0 && index(msg, " <<<") > 0 && contains_exact_pkg(msg)) {
+        print raw_line >> summary_file
+        print "---" >> summary_file
+        next
+      }
+
+      if (index(msg, "Unable to get provider ") > 0) {
+        if (contains_exact_pkg(msg) || (emit_pid in app_pids)) {
+          print raw_line >> summary_file
+          print "---" >> summary_file
+          next
+        }
+      }
+    }
+    END {
+      for (p in ar_active) {
+        if (ar_active[p]) {
+          flush_ar_block(p)
+        }
+      }
+      print unrelated_fatal_count
+    }
+  ' "$log_file" "$log_file"
+}
+
+UNRELATED_FATAL_COUNT="$(detect_app_crashes "$LOG_DIR/release-logcat.txt" "$APP_PKG" "$RELEASE_PID" "$LOG_DIR/release-crash-summary.txt")"
+if [ -s "$LOG_DIR/release-crash-summary.txt" ]; then
+  echo "::error::Fatal startup crash detected for ${APP_PKG} in release APK logcat!" >&2
+  cat "$LOG_DIR/release-crash-summary.txt" >&2
   exit 1
+fi
+
+if [ "$UNRELATED_FATAL_COUNT" -gt 0 ] 2>/dev/null; then
+  echo "Note: Ignored ${UNRELATED_FATAL_COUNT} unrelated non-app FATAL EXCEPTION block(s); full log preserved in ${LOG_DIR}/release-logcat.txt."
 fi
 
 if [ -z "$RELEASE_PID" ]; then

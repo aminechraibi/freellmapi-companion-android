@@ -226,6 +226,7 @@ fun FreeLLMApp(viewModel: MainViewModel) {
                                 onCopyUrl = viewModel::copyToClipboard,
                                 onShareConnection = viewModel::shareConnectionInfo,
                                 onSelectNetworkMode = viewModel::setNetworkMode,
+                                onConfirmNetworkModeRestart = viewModel::confirmNetworkModeRestart,
                                 onCorrectiveAction = viewModel::handleCorrectiveAction
                             )
 

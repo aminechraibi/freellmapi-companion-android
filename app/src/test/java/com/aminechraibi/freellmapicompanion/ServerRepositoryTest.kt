@@ -408,4 +408,220 @@ class ServerRepositoryTest {
         assertTrue(res.exceptionOrNull() is BackgroundRestrictedException)
         assertTrue(repo.snapshot.value.backgroundRestricted)
     }
+
+    @Test
+    fun `restartForNetworkMode switches LOCAL to LAN and emits app and widget updates only after verification`() = runTest {
+        var fakeTime = 0L
+        var running = true
+        val sequence = mutableListOf<String>()
+        val emitted = mutableListOf<com.aminechraibi.freellmapicompanion.data.model.ServerSnapshot>()
+        val http = FakeHttpClient().apply {
+            dashboard = EndpointHealth(EndpointStatus.ONLINE, 200, 5)
+            api = EndpointHealth(EndpointStatus.ONLINE, 200, 5)
+        }
+        val termux = FakeTermuxGateway().apply {
+            handler = { script ->
+                when {
+                    script.contains("send-keys") -> {
+                        sequence.add("stop")
+                        running = false
+                        http.dashboard = EndpointHealth(EndpointStatus.OFFLINE)
+                        http.api = EndpointHealth(EndpointStatus.OFFLINE)
+                        TermuxCommandResult(stdout = "STOPPED_GRACEFUL", exitCode = 0)
+                    }
+                    script.contains("tmux new-session") -> {
+                        sequence.add(if (script.contains("dev:lan")) "start_lan" else "start_local")
+                        running = true
+                        http.dashboard = EndpointHealth(EndpointStatus.ONLINE, 200, 5)
+                        http.api = EndpointHealth(EndpointStatus.ONLINE, 200, 5)
+                        TermuxCommandResult(stdout = "STARTED", exitCode = 0)
+                    }
+                    else -> TermuxCommandResult(
+                        stdout = "DIR_EXISTS=true\nTMUX_INSTALLED=true\nSESSION_ALIVE=$running",
+                        exitCode = 0
+                    )
+                }
+            }
+        }
+        val repo = ServerRepository(
+            termux = termux,
+            httpClient = http,
+            logger = null,
+            localIpProvider = { "192.168.1.50" },
+            onSnapshotChanged = { emitted.add(it) },
+            clock = { fakeTime += 500L; fakeTime },
+            delayFn = {}
+        )
+
+        val initial = repo.refreshStatus(defaultSettings.copy(networkMode = NetworkMode.LOCAL))
+        assertEquals(ServerState.RUNNING, initial.state)
+        emitted.clear()
+
+        val target = defaultSettings.copy(networkMode = NetworkMode.LAN, lanExposureConsented = true)
+        val res = repo.restartForNetworkMode(
+            previousSettings = defaultSettings,
+            targetSettings = target,
+            onVerified = { sequence.add("persist_settings") }
+        )
+
+        assertTrue(res.isSuccess)
+        assertEquals(listOf("stop", "start_lan", "persist_settings"), sequence)
+        // Only the final verified RUNNING snapshot in LAN mode should be emitted.
+        assertEquals(1, emitted.size)
+        assertEquals(ServerState.RUNNING, emitted.single().state)
+        assertEquals(NetworkMode.LAN, emitted.single().networkMode)
+        assertTrue(emitted.single().isLanBound)
+    }
+
+    @Test
+    fun `restartForNetworkMode retains previous snapshot and skips persist when restart fails`() = runTest {
+        var fakeTime = 0L
+        var running = true
+        var verifiedCalled = false
+        val emitted = mutableListOf<com.aminechraibi.freellmapicompanion.data.model.ServerSnapshot>()
+        val http = FakeHttpClient().apply {
+            dashboard = EndpointHealth(EndpointStatus.ONLINE, 200, 5)
+            api = EndpointHealth(EndpointStatus.ONLINE, 200, 5)
+        }
+        val termux = FakeTermuxGateway().apply {
+            handler = { script ->
+                when {
+                    script.contains("send-keys") -> {
+                        running = false
+                        http.dashboard = EndpointHealth(EndpointStatus.OFFLINE)
+                        http.api = EndpointHealth(EndpointStatus.OFFLINE)
+                        TermuxCommandResult(stdout = "STOPPED_GRACEFUL", exitCode = 0)
+                    }
+                    script.contains("tmux new-session") -> {
+                        TermuxCommandResult(exitCode = 1, stderr = "launch failed")
+                    }
+                    else -> TermuxCommandResult(
+                        stdout = "DIR_EXISTS=true\nTMUX_INSTALLED=true\nSESSION_ALIVE=$running",
+                        exitCode = 0
+                    )
+                }
+            }
+        }
+        val repo = ServerRepository(
+            termux = termux,
+            httpClient = http,
+            logger = null,
+            localIpProvider = { "192.168.1.50" },
+            onSnapshotChanged = { emitted.add(it) },
+            clock = { fakeTime += 500L; fakeTime },
+            delayFn = {}
+        )
+
+        val initial = repo.refreshStatus(defaultSettings.copy(networkMode = NetworkMode.LOCAL))
+        assertEquals(ServerState.RUNNING, initial.state)
+        emitted.clear()
+
+        val target = defaultSettings.copy(networkMode = NetworkMode.LAN, lanExposureConsented = true)
+        val res = repo.restartForNetworkMode(
+            previousSettings = defaultSettings,
+            targetSettings = target,
+            onVerified = { verifiedCalled = true }
+        )
+
+        assertTrue(res.isFailure)
+        assertFalse(verifiedCalled)
+        assertTrue(emitted.isEmpty())
+        assertEquals(ServerState.RUNNING, repo.snapshot.value.state)
+        assertEquals(NetworkMode.LOCAL, repo.snapshot.value.networkMode)
+    }
+
+    @Test
+    fun `restartForNetworkMode does not stop running server when switching to LAN without Wi-Fi IP`() = runTest {
+        var stopCalled = false
+        val termux = FakeTermuxGateway().apply {
+            handler = { script ->
+                if (script.contains("send-keys")) stopCalled = true
+                TermuxCommandResult(stdout = "DIR_EXISTS=true\nTMUX_INSTALLED=true\nSESSION_ALIVE=true", exitCode = 0)
+            }
+        }
+        val http = FakeHttpClient().apply {
+            dashboard = EndpointHealth(EndpointStatus.ONLINE, 200, 5)
+            api = EndpointHealth(EndpointStatus.ONLINE, 200, 5)
+        }
+        val repo = ServerRepository(termux, http, null, { null }, delayFn = {})
+        repo.refreshStatus(defaultSettings.copy(networkMode = NetworkMode.LOCAL))
+
+        val res = repo.restartForNetworkMode(
+            previousSettings = defaultSettings,
+            targetSettings = defaultSettings.copy(networkMode = NetworkMode.LAN, lanExposureConsented = true)
+        )
+
+        assertTrue(res.isFailure)
+        assertFalse(stopCalled)
+        assertEquals(NetworkMode.LOCAL, repo.snapshot.value.networkMode)
+    }
+
+    @Test
+    fun `restartForNetworkMode switches LAN back to LOCAL using localStartCommand`() = runTest {
+        var fakeTime = 0L
+        var running = true
+        val sequence = mutableListOf<String>()
+        val emitted = mutableListOf<com.aminechraibi.freellmapicompanion.data.model.ServerSnapshot>()
+        val lanSettings = defaultSettings.copy(networkMode = NetworkMode.LAN, lanExposureConsented = true)
+        val localSettings = lanSettings.copy(networkMode = NetworkMode.LOCAL)
+        val http = object : GatewayHttpClient {
+            var localOnly = false
+            override suspend fun checkDashboard(host: String, port: Int): EndpointHealth {
+                if (!running) return EndpointHealth(EndpointStatus.OFFLINE)
+                if (localOnly && host != "localhost") return EndpointHealth(EndpointStatus.OFFLINE)
+                return EndpointHealth(EndpointStatus.ONLINE, 200, 5)
+            }
+            override suspend fun checkApi(host: String, port: Int): EndpointHealth {
+                if (!running) return EndpointHealth(EndpointStatus.OFFLINE)
+                if (localOnly && host != "localhost") return EndpointHealth(EndpointStatus.OFFLINE)
+                return EndpointHealth(EndpointStatus.ONLINE, 200, 5)
+            }
+            override suspend fun fetchUpstreamReleaseInfo() = Result.success(UpstreamReleaseInfo())
+        }
+        val termux = FakeTermuxGateway().apply {
+            handler = { script ->
+                when {
+                    script.contains("send-keys") -> {
+                        sequence.add("stop")
+                        running = false
+                        TermuxCommandResult(stdout = "STOPPED_GRACEFUL", exitCode = 0)
+                    }
+                    script.contains("tmux new-session") -> {
+                        sequence.add(if (script.contains("dev:lan")) "start_lan" else "start_local")
+                        http.localOnly = !script.contains("dev:lan")
+                        running = true
+                        TermuxCommandResult(stdout = "STARTED", exitCode = 0)
+                    }
+                    else -> TermuxCommandResult(
+                        stdout = "DIR_EXISTS=true\nTMUX_INSTALLED=true\nSESSION_ALIVE=$running",
+                        exitCode = 0
+                    )
+                }
+            }
+        }
+        val repo = ServerRepository(
+            termux = termux,
+            httpClient = http,
+            logger = null,
+            localIpProvider = { "192.168.1.50" },
+            onSnapshotChanged = { emitted.add(it) },
+            clock = { fakeTime += 500L; fakeTime },
+            delayFn = {}
+        )
+
+        repo.refreshStatus(lanSettings)
+        emitted.clear()
+
+        val res = repo.restartForNetworkMode(
+            previousSettings = lanSettings,
+            targetSettings = localSettings,
+            onVerified = { sequence.add("persist_local") }
+        )
+
+        assertTrue(res.isSuccess)
+        assertEquals(listOf("stop", "start_local", "persist_local"), sequence)
+        assertEquals(1, emitted.size)
+        assertEquals(NetworkMode.LOCAL, emitted.single().networkMode)
+        assertFalse(emitted.single().isLanBound)
+    }
 }

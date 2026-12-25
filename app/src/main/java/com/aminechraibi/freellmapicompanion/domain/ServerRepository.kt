@@ -393,6 +393,120 @@ class ServerRepository(
         }
     }
 
+    /**
+     * Restarts a running server to apply a new network mode while leaving app
+     * and widget snapshots untouched until the restarted server is verified
+     * online in the target mode.
+     */
+    suspend fun restartForNetworkMode(
+        previousSettings: AppSettings,
+        targetSettings: AppSettings,
+        onVerified: suspend (ServerSnapshot) -> Unit = {}
+    ): Result<ServerSnapshot> {
+        requestCancelActiveStart()
+        return actionMutex.withLock {
+            _actionInFlight.value = true
+            startCancelRequested.set(false)
+            try {
+                val blocker = checkPreconditions(targetSettings)
+                if (blocker != null) {
+                    val msg = blocker.statusDetail ?: blocker.state.label
+                    logger?.warn("network_mode", msg)
+                    return@withLock Result.failure(IllegalStateException(msg))
+                }
+
+                if (targetSettings.networkMode == NetworkMode.LAN && localIpProvider().isNullOrBlank()) {
+                    val msg = "Connect to Wi-Fi before switching a running server to LAN access."
+                    logger?.warn("network_mode", msg)
+                    return@withLock Result.failure(IllegalStateException(msg))
+                }
+
+                val startScript = TermuxScripts.buildStartScript(targetSettings, targetSettings.networkMode)
+                    .getOrElse { err ->
+                        logger?.error("network_mode", err.message ?: "Invalid start command")
+                        return@withLock Result.failure(err)
+                    }
+
+                logger?.info(
+                    "network_mode",
+                    "Restarting to switch from ${previousSettings.networkMode.label} to ${targetSettings.networkMode.label}…"
+                )
+                val stopRes = performStopInternal(previousSettings, emitUpdates = false)
+                if (stopRes.isFailure) {
+                    return@withLock stopRes
+                }
+
+                delayFn(500L)
+                val postStopBlocker = checkPreconditions(targetSettings)
+                if (postStopBlocker != null) {
+                    val msg = postStopBlocker.statusDetail ?: postStopBlocker.state.label
+                    logger?.warn("network_mode", msg)
+                    return@withLock Result.failure(IllegalStateException(msg))
+                }
+
+                val startExec = runShell(startScript, targetSettings, timeoutMs = 15_000L)
+                if (!startExec.isSuccess) {
+                    val msg = startExec.combinedError ?: "Failed to start server in ${targetSettings.networkMode.label}."
+                    logger?.error("network_mode", msg, startExec.exitCode)
+                    val failure = if (startExec.isBackgroundRestricted) {
+                        BackgroundRestrictedException(msg)
+                    } else {
+                        IllegalStateException(msg)
+                    }
+                    return@withLock Result.failure(failure)
+                }
+
+                val deadlineMs = clock() + (targetSettings.startupTimeoutSeconds.coerceIn(10, 120) * 1000L)
+                var latest = _snapshot.value
+                while (clock() < deadlineMs) {
+                    if (startCancelRequested.get()) {
+                        return@withLock Result.failure(
+                            StartCancelledException("Network mode restart cancelled by a newer command.")
+                        )
+                    }
+                    delayFn(1500L)
+                    if (startCancelRequested.get()) {
+                        return@withLock Result.failure(
+                            StartCancelledException("Network mode restart cancelled by a newer command.")
+                        )
+                    }
+                    latest = performStatusCheck(
+                        settings = targetSettings,
+                        keepTransitionLabel = true,
+                        emitUpdates = false
+                    )
+                    if (latest.backgroundRestricted) {
+                        val msg = latest.statusDetail ?: "Android blocked starting Termux in the background."
+                        logger?.error("network_mode", msg)
+                        return@withLock Result.failure(BackgroundRestrictedException(msg))
+                    }
+                    if (latest.state == ServerState.RUNNING) {
+                        onVerified(latest)
+                        emitSnapshot(latest)
+                        logger?.info("network_mode", "Restart verified in ${targetSettings.networkMode.label}.")
+                        return@withLock Result.success(latest)
+                    }
+                    if (latest.tmuxSessionAlive == false && !latest.dashboardHealth.isReachable && !latest.apiHealth.isReachable) {
+                        val msg = "Server process exited during restart. Open logs for details."
+                        logger?.error("network_mode", msg)
+                        return@withLock Result.failure(IllegalStateException(msg))
+                    }
+                }
+
+                val msg = if (latest.dashboardHealth.isReachable || latest.apiHealth.isReachable) {
+                    "Restart timed out; only one endpoint responded in ${targetSettings.networkMode.label}."
+                } else {
+                    "Restart timed out waiting for dashboard and API in ${targetSettings.networkMode.label}."
+                }
+                logger?.warn("network_mode", msg)
+                Result.failure(IllegalStateException(msg))
+            } finally {
+                startCancelRequested.set(false)
+                _actionInFlight.value = false
+            }
+        }
+    }
+
     suspend fun fetchRecentLogs(settings: AppSettings, lines: Int = 120): Result<String> {
         _isFetchingLogs.value = true
         return try {
@@ -966,24 +1080,29 @@ class ServerRepository(
         }
     }
 
-    private suspend fun performStopInternal(settings: AppSettings): Result<ServerSnapshot> {
+    private suspend fun performStopInternal(
+        settings: AppSettings,
+        emitUpdates: Boolean = true
+    ): Result<ServerSnapshot> {
         val blocker = checkPreconditions(settings)
         if (blocker != null) {
-            emitSnapshot(blocker)
+            if (emitUpdates) emitSnapshot(blocker)
             return Result.failure(IllegalStateException(blocker.statusDetail ?: blocker.state.label))
         }
 
-        emitSnapshot(
-            _snapshot.value.copy(
-                state = ServerState.STOPPING,
-                statusDetail = "Sending graceful stop to tmux (${settings.tmuxSessionName})…",
-                correctiveAction = null
+        if (emitUpdates) {
+            emitSnapshot(
+                _snapshot.value.copy(
+                    state = ServerState.STOPPING,
+                    statusDetail = "Sending graceful stop to tmux (${settings.tmuxSessionName})…",
+                    correctiveAction = null
+                )
             )
-        )
+        }
 
         val script = TermuxScripts.buildStopScript(settings).getOrElse { err ->
             val failed = failSnapshot(settings, ServerState.ERROR, err.message ?: "Invalid configuration", CorrectiveAction.OPEN_SETUP_WIZARD)
-            emitSnapshot(failed)
+            if (emitUpdates) emitSnapshot(failed)
             return Result.failure(err)
         }
 
@@ -998,7 +1117,7 @@ class ServerRepository(
                 action = action,
                 backgroundRestricted = execResult.isBackgroundRestricted
             )
-            emitSnapshot(failed)
+            if (emitUpdates) emitSnapshot(failed)
             logger?.error("stop", msg, execResult.exitCode)
             val failure = if (execResult.isBackgroundRestricted) {
                 BackgroundRestrictedException(msg)
@@ -1009,7 +1128,7 @@ class ServerRepository(
         }
 
         delayFn(300L)
-        val after = performStatusCheck(settings, keepTransitionLabel = false)
+        val after = performStatusCheck(settings, keepTransitionLabel = false, emitUpdates = emitUpdates)
         return if (after.state == ServerState.STOPPED || after.tmuxSessionAlive == false) {
             val detail = when {
                 execResult.stdout.contains("STOPPED_GRACEFUL") -> "Stopped gracefully."
@@ -1026,7 +1145,7 @@ class ServerRepository(
                 statusDetail = detail,
                 correctiveAction = null
             )
-            emitSnapshot(finalSnap)
+            if (emitUpdates) emitSnapshot(finalSnap)
             logger?.info("stop", detail)
             Result.success(finalSnap)
         } else {
@@ -1036,7 +1155,7 @@ class ServerRepository(
                 statusDetail = msg,
                 correctiveAction = CorrectiveAction.OPEN_TERMUX
             )
-            emitSnapshot(warnSnap)
+            if (emitUpdates) emitSnapshot(warnSnap)
             logger?.warn("stop", msg)
             Result.failure(IllegalStateException(msg))
         }
@@ -1044,13 +1163,14 @@ class ServerRepository(
 
     private suspend fun performStatusCheck(
         settings: AppSettings,
-        keepTransitionLabel: Boolean
+        keepTransitionLabel: Boolean,
+        emitUpdates: Boolean = true
     ): ServerSnapshot {
         val now = clock()
         val ip = localIpProvider()
         val probeHost = if (settings.networkMode == NetworkMode.LAN && !ip.isNullOrBlank()) ip else "localhost"
 
-        if (!keepTransitionLabel) {
+        if (!keepTransitionLabel && emitUpdates) {
             emitSnapshot(
                 _snapshot.value.copy(
                     state = ServerState.CHECKING,
@@ -1161,7 +1281,9 @@ class ServerRepository(
             correctiveAction = if (bindingWarning != null && corrective == null) CorrectiveAction.OPEN_TERMUX else corrective,
             backgroundRestricted = backgroundRestricted
         )
-        emitSnapshot(next)
+        if (emitUpdates) {
+            emitSnapshot(next)
+        }
         return next
     }
 

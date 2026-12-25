@@ -2,6 +2,15 @@
 
 All notable changes to **FreeLLMAPI Companion** are documented in this file.
 
+## [1.0.5] - 2026-12-25
+
+### Changed
+- **Network mode switch confirmation:** Switching between **Local only** and **LAN access** while the server is running now displays a confirmation dialog to restart FreeLLMAPI and apply the new mode (combined with the LAN security warning when LAN access has not yet been consented). Cancelling retains the previous mode untouched.
+- **Verified-only status updates:** Added `ServerRepository.restartForNetworkMode` and `MainViewModel.confirmNetworkModeRestart` so persisted network mode, app snapshot, and Glance widget status only update after the restarted server is verified online in the target mode; failures or missing Wi-Fi IP leave the previous mode and status intact.
+
+### Testing
+- Added regression tests covering verified `LOCAL -> LAN` and `LAN -> LOCAL` restarts, suppression of intermediate app/widget snapshot emissions, failure retention (stop error, start error, missing Wi-Fi IP), and callback ordering.
+
 ## [1.0.4] - 2026-12-25
 
 ### Fixed

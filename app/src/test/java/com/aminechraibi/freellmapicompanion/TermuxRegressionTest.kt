@@ -25,9 +25,9 @@ import org.robolectric.annotation.Config
 class TermuxRegressionTest {
 
     @Test
-    fun `version metadata is bumped to 1_0_4 and code 5`() {
-        assertEquals("1.0.4", BuildConfig.VERSION_NAME)
-        assertEquals(5, BuildConfig.VERSION_CODE)
+    fun `version metadata is bumped to 1_0_5 and code 6`() {
+        assertEquals("1.0.5", BuildConfig.VERSION_NAME)
+        assertEquals(6, BuildConfig.VERSION_CODE)
         assertEquals("com.aminechraibi.freellmapicompanion", BuildConfig.APPLICATION_ID)
     }
 
