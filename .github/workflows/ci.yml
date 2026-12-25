@@ -79,11 +79,92 @@ jobs:
       - name: Run Android Lint
         run: ./gradlew :app:lintDebug --stacktrace
 
-      - name: Verify release compilation & R8 shrinking
-        run: ./gradlew :app:minifyReleaseWithR8 --stacktrace
+      - name: Compile instrumentation tests
+        run: ./gradlew :app:compileDebugAndroidTestKotlin --stacktrace
 
       - name: Assemble debug APK
         run: ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Generate ephemeral signing keystore for CI smoke test
+        run: |
+          rm -f "${RUNNER_TEMP}/ci-smoke.jks"
+          keytool -genkeypair -v \
+            -keystore "${RUNNER_TEMP}/ci-smoke.jks" \
+            -storepass "ci-smoke-pass" \
+            -keypass "ci-smoke-pass" \
+            -alias "ci-smoke" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 2 \
+            -dname "CN=CI Smoke Test,O=FreeLLMAPICompanion,C=US"
+
+      - name: Build optimized release APK (R8 + resource shrinking)
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/ci-smoke.jks
+          STORE_PASSWORD: ci-smoke-pass
+          KEY_ALIAS: ci-smoke
+          KEY_PASSWORD: ci-smoke-pass
+        run: ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Remove ephemeral signing keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/ci-smoke.jks"
+
+      - name: Verify R8-preserved constructors with dexdump
+        run: |
+          APK_FILE=$(ls app/build/outputs/apk/release/*.apk | grep -v unsigned | head -n1 || echo "")
+          if [ -z "$APK_FILE" ] || [ ! -f "$APK_FILE" ]; then
+            echo "::error::No signed release APK produced."
+            exit 1
+          fi
+          DEXDUMP=$(find "${ANDROID_SDK_ROOT}/build-tools" -name dexdump | sort -V | tail -n1 || echo "")
+          if [ -z "$DEXDUMP" ]; then
+            echo "::error::dexdump not found in ANDROID_SDK_ROOT/build-tools."
+            exit 1
+          fi
+          TMP_DIR=$(mktemp -d)
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          unzip -q "$APK_FILE" 'classes*.dex' -d "$TMP_DIR"
+          for dex in "$TMP_DIR"/classes*.dex; do
+            "$DEXDUMP" "$dex" >> "$TMP_DIR/dexdump.txt"
+          done
+
+          check_ctor() {
+            TARGET_CLASS="$1"
+            TYPE_REGEX="$2"
+            FOUND=$(awk -v cls="$TARGET_CLASS" -v typ="$TYPE_REGEX" '
+              BEGIN { q = sprintf("%c", 39) }
+              $1 == "Class" && $2 == "descriptor" {
+                in_cls = ($4 == q cls q)
+                saw_init = 0
+              }
+              in_cls && $1 == "name" && $3 == q "<init>" q {
+                saw_init = 1
+                next
+              }
+              in_cls && saw_init && $1 == "type" {
+                if ($3 ~ typ) { print "OK"; exit 0 }
+                saw_init = 0
+              }
+            ' "$TMP_DIR/dexdump.txt")
+            if [ "$FOUND" != "OK" ]; then
+              echo "::error::Missing R8-preserved <init> (${TYPE_REGEX}) on ${TARGET_CLASS}"
+              exit 1
+            fi
+            echo "Verified <init> (${TYPE_REGEX}) on ${TARGET_CLASS}"
+          }
+
+          check_ctor "Landroidx/work/impl/WorkDatabase_Impl;" "[(][)]V"
+          check_ctor "Landroidx/work/WorkManagerInitializer;" "[(][)]V"
+          check_ctor "Lcom/aminechraibi/freellmapicompanion/widget/WidgetCommandWorker;" "Landroid/content/Context;"
+          check_ctor "Lcom/aminechraibi/freellmapicompanion/domain/StatusCheckWorker;" "Landroid/content/Context;"
+          check_ctor "Lcom/aminechraibi/freellmapicompanion/termux/TermuxResultReceiver;" "[(][)]V"
+          check_ctor "Lcom/aminechraibi/freellmapicompanion/widget/CompactWidgetReceiver;" "[(][)]V"
+          check_ctor "Lcom/aminechraibi/freellmapicompanion/widget/StandardWidgetReceiver;" "[(][)]V"
+          check_ctor "Lcom/aminechraibi/freellmapicompanion/widget/ExtendedWidgetReceiver;" "[(][)]V"
+
+          mkdir -p ci-release-apk
+          cp "$APK_FILE" ci-release-apk/app-release.apk
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
@@ -91,3 +172,62 @@ jobs:
           name: debug-apk
           path: app/build/outputs/apk/debug/*.apk
           retention-days: 30
+
+      - name: Upload ephemeral release APK for smoke test
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-smoke-apk
+          path: ci-release-apk/app-release.apk
+          retention-days: 7
+
+  emulator-smoke-test:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download release smoke APK
+        uses: actions/download-artifact@v4
+        with:
+          name: release-smoke-apk
+          path: ci-release-apk
+
+      - name: Enable KVM group permissions
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+          else
+            echo "::warning::/dev/kvm is unavailable on this runner; emulator may be slow or fail to boot."
+          fi
+
+      - name: Cold-start optimized release APK on Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            set -e
+            PKG="com.aminechraibi.freellmapicompanion"
+            adb shell input keyevent 82 || true
+            adb logcat -c
+            adb install -r ci-release-apk/app-release.apk
+            adb shell am start -W -n "${PKG}/.MainActivity"
+            sleep 6
+            PID=$(adb shell pidof "$PKG" | tr -d '\r' || true)
+            LOGCAT=$(adb logcat -d -b crash -b main)
+            if printf '%s\n' "$LOGCAT" | grep -Eq "FATAL EXCEPTION|NoSuchMethodException|WorkDatabase_Impl|InitializationProvider|Unable to get provider"; then
+              echo "::error::Fatal startup crash detected in emulator logcat!"
+              printf '%s\n' "$LOGCAT" | grep -C 10 -E "FATAL EXCEPTION|NoSuchMethodException|WorkDatabase_Impl|InitializationProvider|Unable to get provider" || true
+              exit 1
+            fi
+            if [ -z "$PID" ]; then
+              echo "::error::App process ${PKG} is not running 6 seconds after cold start!"
+              printf '%s\n' "$LOGCAT" | tail -n 120
+              exit 1
+            fi
+            echo "Release APK cold-start smoke test passed (PID=${PID})."

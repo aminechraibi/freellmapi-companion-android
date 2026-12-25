@@ -79,9 +79,9 @@ Enabling LAN mode runs your configured LAN startup command (default `npm run dev
 - Automatic idle shutdown is disabled by default because upstream FreeLLMAPI does not expose a guaranteed active-stream telemetry endpoint across all versions.
 - Local cleartext HTTP is limited at runtime to loopback (`localhost`, `127.0.0.1`, `::1`) and RFC-1918 private LAN addresses.
 
-## Automated Releases
+## Automated Releases & CI
 
-See `.github/workflows/release.yml`. Releases validate monotonically increasing `versionCode`, run tests & lint, build with R8 shrinking, verify signatures using `apksigner`, attach SHA-256 checksums, enforce tag-to-commit consistency, and safely retry incomplete/draft releases missing either the `.apk` or `.apk.sha256` asset without duplicating tags. Add these repository secrets:
+See `.github/workflows/ci.yml` and `.github/workflows/release.yml`. Every push runs unit/Robolectric tests, Android Lint, `ReleaseStartupInstrumentedTest` compilation, R8 minification & resource shrinking, a `dexdump` bytecode check verifying `WorkDatabase_Impl.<init>()` and other reflective constructors survived R8, and a headless Android emulator cold-start smoke test. Releases additionally verify `apksigner` signatures, attach SHA-256 checksums, enforce monotonic `versionCode` and tag-to-commit consistency, safely retry incomplete/draft releases missing either the `.apk` or `.apk.sha256` asset, and run the emulator smoke test on the **exact signed release APK** before publishing. Add these repository secrets:
 - `ANDROID_KEYSTORE_BASE64`
 - `ANDROID_KEYSTORE_PASSWORD`
 - `ANDROID_KEY_ALIAS`

@@ -2,6 +2,17 @@
 
 All notable changes to **FreeLLMAPI Companion** are documented in this file.
 
+## [1.0.3] - 2026-12-25
+
+### Fixed
+- **Release startup crash (`NoSuchMethodException: androidx.work.impl.WorkDatabase_Impl.<init> []`):** `room-runtime:2.6.1`'s consumer ProGuard rules keep classes extending `RoomDatabase` without explicitly keeping their no-arg constructor, allowing R8 full mode (AGP 9.1.1) to strip `WorkDatabase_Impl.<init>()` while keeping the class shell. Added targeted keep rules in `app/proguard-rules.pro` for `RoomDatabase`, `WorkDatabase_Impl`, `WorkDatabase_AutoMigration_*_Impl`, `androidx.startup.Initializer`, `WorkManagerInitializer`, and `InputMerger` constructors while keeping R8 minification and resource shrinking enabled.
+- **Widget queue reliability:** Retains all v1.0.2 serialized FIFO queue, deduplication, Stop-during-Start cancellation, and background-restriction fallback improvements.
+
+### Testing & CI
+- Added `ReleaseStartupInstrumentedTest` verifying reflective `WorkDatabase_Impl` and `WorkManagerInitializer` instantiation, real WorkManager database round-trip enqueue/query/cancel, `MainActivity` cold start, and widget queue stop-during-start behavior on device.
+- Added automated `dexdump` bytecode verification in both `.github/workflows/ci.yml` and `.github/workflows/release.yml` confirming required `<init>` constructors survive R8 shrinking.
+- Added headless Android emulator cold-start smoke tests to `.github/workflows/ci.yml` (ephemeral-signed release APK) and as a mandatory pre-publish gate in `.github/workflows/release.yml` (testing the exact signed release APK before uploading/publishing).
+
 ## [1.0.2] - 2026-12-25
 
 ### Fixed

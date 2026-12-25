@@ -5,16 +5,25 @@ on:
     branches: [ main, master ]
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
+  build-and-verify:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      publish_needed: ${{ steps.version.outputs.publish_needed }}
+      version_name: ${{ steps.version.outputs.version_name }}
+      version_code: ${{ steps.version.outputs.version_code }}
+      tag: ${{ steps.version.outputs.tag }}
+      expected_apk: ${{ steps.version.outputs.expected_apk }}
+      expected_sha: ${{ steps.version.outputs.expected_sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -167,6 +176,10 @@ jobs:
         if: steps.version.outputs.publish_needed == 'true'
         run: ./gradlew :app:lintDebug --stacktrace
 
+      - name: Compile instrumentation tests
+        if: steps.version.outputs.publish_needed == 'true'
+        run: ./gradlew :app:compileDebugAndroidTestKotlin --stacktrace
+
       - name: Decode release keystore
         if: steps.version.outputs.publish_needed == 'true'
         env:
@@ -184,7 +197,11 @@ jobs:
         run: |
           ./gradlew :app:assembleRelease --stacktrace
 
-      - name: Verify APK signature with apksigner & generate SHA-256
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release.jks"
+
+      - name: Verify APK signature, R8 constructors (dexdump) & generate SHA-256
         if: steps.version.outputs.publish_needed == 'true'
         run: |
           mkdir -p release-assets
@@ -199,19 +216,58 @@ jobs:
             exit 1
           fi
           "$APKSIGNER" verify --verbose --print-certs "$APK_FILE"
-          OUT_NAME="FreeLLMAPI-Companion-${{ steps.version.outputs.version_name }}.apk"
+
+          DEXDUMP=$(find "${ANDROID_SDK_ROOT}/build-tools" -name dexdump | sort -V | tail -n1 || echo "")
+          if [ -z "$DEXDUMP" ]; then
+            echo "::error::dexdump not found in ANDROID_SDK_ROOT/build-tools."
+            exit 1
+          fi
+          TMP_DIR=$(mktemp -d)
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          unzip -q "$APK_FILE" 'classes*.dex' -d "$TMP_DIR"
+          for dex in "$TMP_DIR"/classes*.dex; do
+            "$DEXDUMP" "$dex" >> "$TMP_DIR/dexdump.txt"
+          done
+
+          check_ctor() {
+            TARGET_CLASS="$1"
+            TYPE_REGEX="$2"
+            FOUND=$(awk -v cls="$TARGET_CLASS" -v typ="$TYPE_REGEX" '
+              BEGIN { q = sprintf("%c", 39) }
+              $1 == "Class" && $2 == "descriptor" {
+                in_cls = ($4 == q cls q)
+                saw_init = 0
+              }
+              in_cls && $1 == "name" && $3 == q "<init>" q {
+                saw_init = 1
+                next
+              }
+              in_cls && saw_init && $1 == "type" {
+                if ($3 ~ typ) { print "OK"; exit 0 }
+                saw_init = 0
+              }
+            ' "$TMP_DIR/dexdump.txt")
+            if [ "$FOUND" != "OK" ]; then
+              echo "::error::Missing R8-preserved <init> (${TYPE_REGEX}) on ${TARGET_CLASS}"
+              exit 1
+            fi
+            echo "Verified <init> (${TYPE_REGEX}) on ${TARGET_CLASS}"
+          }
+
+          check_ctor "Landroidx/work/impl/WorkDatabase_Impl;" "[(][)]V"
+          check_ctor "Landroidx/work/WorkManagerInitializer;" "[(][)]V"
+          check_ctor "Lcom/aminechraibi/freellmapicompanion/widget/WidgetCommandWorker;" "Landroid/content/Context;"
+          check_ctor "Lcom/aminechraibi/freellmapicompanion/domain/StatusCheckWorker;" "Landroid/content/Context;"
+          check_ctor "Lcom/aminechraibi/freellmapicompanion/termux/TermuxResultReceiver;" "[(][)]V"
+          check_ctor "Lcom/aminechraibi/freellmapicompanion/widget/CompactWidgetReceiver;" "[(][)]V"
+          check_ctor "Lcom/aminechraibi/freellmapicompanion/widget/StandardWidgetReceiver;" "[(][)]V"
+          check_ctor "Lcom/aminechraibi/freellmapicompanion/widget/ExtendedWidgetReceiver;" "[(][)]V"
+
+          OUT_NAME="${{ steps.version.outputs.expected_apk }}"
           cp "$APK_FILE" "release-assets/${OUT_NAME}"
           (cd release-assets && sha256sum "${OUT_NAME}" > "${OUT_NAME}.sha256")
-          awk "/^## \\[${{ steps.version.outputs.version_name }}\\]/{flag=1;next}/^## \\[/{flag=0}flag" CHANGELOG.md > release-notes.md
-          if [ ! -s release-notes.md ]; then
-            echo "Release ${{ steps.version.outputs.tag }} (versionCode ${{ steps.version.outputs.version_code }})." > release-notes.md
-          fi
 
-      - name: Remove temporary keystore
-        if: always()
-        run: rm -f "${RUNNER_TEMP}/release.jks"
-
-      - name: Upload signed release artifacts
+      - name: Upload staged release assets for smoke test
         if: steps.version.outputs.publish_needed == 'true'
         uses: actions/upload-artifact@v4
         with:
@@ -219,13 +275,100 @@ jobs:
           path: release-assets/*
           retention-days: 30
 
+  emulator-smoke-test:
+    needs: build-and-verify
+    if: needs.build-and-verify.outputs.publish_needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Download signed release APK
+        uses: actions/download-artifact@v4
+        with:
+          name: release-${{ needs.build-and-verify.outputs.tag }}
+          path: release-assets
+
+      - name: Verify APK checksum before smoke test
+        run: |
+          (cd release-assets && sha256sum -c "${{ needs.build-and-verify.outputs.expected_sha }}")
+
+      - name: Enable KVM group permissions
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+          else
+            echo "::warning::/dev/kvm is unavailable on this runner; emulator may be slow or fail to boot."
+          fi
+
+      - name: Cold-start signed release APK on Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            set -e
+            PKG="com.aminechraibi.freellmapicompanion"
+            APK_PATH="release-assets/${{ needs.build-and-verify.outputs.expected_apk }}"
+            adb shell input keyevent 82 || true
+            adb logcat -c
+            adb install -r "$APK_PATH"
+            adb shell am start -W -n "${PKG}/.MainActivity"
+            sleep 6
+            PID=$(adb shell pidof "$PKG" | tr -d '\r' || true)
+            LOGCAT=$(adb logcat -d -b crash -b main)
+            if printf '%s\n' "$LOGCAT" | grep -Eq "FATAL EXCEPTION|NoSuchMethodException|WorkDatabase_Impl|InitializationProvider|Unable to get provider"; then
+              echo "::error::Fatal startup crash detected in signed release APK! Aborting publish."
+              printf '%s\n' "$LOGCAT" | grep -C 10 -E "FATAL EXCEPTION|NoSuchMethodException|WorkDatabase_Impl|InitializationProvider|Unable to get provider" || true
+              exit 1
+            fi
+            if [ -z "$PID" ]; then
+              echo "::error::Signed release APK process ${PKG} is not running 6 seconds after cold start! Aborting publish."
+              printf '%s\n' "$LOGCAT" | tail -n 120
+              exit 1
+            fi
+            echo "Signed release APK cold-start smoke test passed (PID=${PID})."
+
+  publish:
+    needs: [ build-and-verify, emulator-smoke-test ]
+    if: needs.build-and-verify.outputs.publish_needed == 'true' && needs.emulator-smoke-test.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository for changelog notes
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+
+      - name: Download verified release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-${{ needs.build-and-verify.outputs.tag }}
+          path: release-assets
+
+      - name: Verify checksum & extract release notes
+        run: |
+          (cd release-assets && sha256sum -c "${{ needs.build-and-verify.outputs.expected_sha }}")
+          awk "/^## \\[${{ needs.build-and-verify.outputs.version_name }}\\]/{flag=1;next}/^## \\[/{flag=0}flag" CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "Release ${{ needs.build-and-verify.outputs.tag }} (versionCode ${{ needs.build-and-verify.outputs.version_code }})." > release-notes.md
+          fi
+
       - name: Create or update GitHub Release
-        if: steps.version.outputs.publish_needed == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.version.outputs.tag }}
+          tag_name: ${{ needs.build-and-verify.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: FreeLLMAPI Companion ${{ steps.version.outputs.tag }}
+          name: FreeLLMAPI Companion ${{ needs.build-and-verify.outputs.tag }}
           body_path: release-notes.md
           files: release-assets/*
           draft: false
