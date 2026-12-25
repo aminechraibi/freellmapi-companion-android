@@ -1,0 +1,146 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Required for local/LAN HTTP health checks and optional upstream update checks -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- Required by Termux RUN_COMMAND Intent API (no extra storage/location/overlay permissions) -->
+    <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
+
+    <!-- Minimal package visibility for Termux only (avoids QUERY_ALL_PACKAGES) -->
+    <queries>
+        <package android:name="com.termux" />
+        <intent>
+            <action android:name="com.termux.RUN_COMMAND" />
+        </intent>
+    </queries>
+
+    <application
+        android:name=".FreeLLMApplication"
+        android:allowBackup="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.FreeLLMAPICompanion">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.FreeLLMAPICompanion">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Non-exported receiver invoked only via explicit PendingIntent passed to Termux -->
+        <receiver
+            android:name=".termux.TermuxResultReceiver"
+            android:exported="false" />
+
+        <!-- Jetpack Glance Home-Screen Widgets -->
+        <receiver
+            android:name=".widget.CompactWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_compact_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_compact_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.StandardWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_standard_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_standard_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.ExtendedWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_extended_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_extended_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.StartActionWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_action_start_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_action_1x1_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.StopActionWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_action_stop_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_action_1x1_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.RestartActionWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_action_restart_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_action_1x1_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.DashboardActionWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_action_dashboard_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_action_1x1_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.StatusActionWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_action_status_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_action_1x1_info" />
+        </receiver>
+    </application>
+
+</manifest>

@@ -1,0 +1,6 @@
+{
+  "name": "FreeLLMAPI Companion",
+  "description": "Manage a FreeLLMAPI server running in Termux with live status checks, local and LAN gateway controls, diagnostics, and Jetpack Glance home-screen widgets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

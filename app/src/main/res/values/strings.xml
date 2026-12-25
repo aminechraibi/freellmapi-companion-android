@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FreeLLMAPI Companion</string>
+    <string name="app_short_name">FreeLLMAPI</string>
+    <string name="unofficial_notice">Unofficial companion app for FreeLLMAPI &amp; Termux</string>
+
+    <!-- Navigation -->
+    <string name="nav_overview">Overview</string>
+    <string name="nav_widgets">Widgets</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Widget Names & Descriptions -->
+    <string name="widget_compact_label">FreeLLMAPI Compact (2×1)</string>
+    <string name="widget_compact_desc">Status indicator, Start/Stop toggle, and tap-to-refresh</string>
+    <string name="widget_standard_label">FreeLLMAPI Control (4×2)</string>
+    <string name="widget_standard_desc">Server status, IP and API port, Start/Stop/Restart, and Dashboard</string>
+    <string name="widget_extended_label">FreeLLMAPI Extended (4×3)</string>
+    <string name="widget_extended_desc">Full controls, separate Dashboard &amp; API status, LAN badge, and Copy URL</string>
+    <string name="widget_action_start_label">FreeLLMAPI Start (1×1)</string>
+    <string name="widget_action_stop_label">FreeLLMAPI Stop (1×1)</string>
+    <string name="widget_action_restart_label">FreeLLMAPI Restart (1×1)</string>
+    <string name="widget_action_dashboard_label">FreeLLMAPI Dashboard (1×1)</string>
+    <string name="widget_action_status_label">FreeLLMAPI Status (1×1)</string>
+
+    <!-- Upstream Links -->
+    <string name="url_upstream_freellmapi">https://github.com/tashfeenahmed/freellmapi</string>
+    <string name="url_termux_docs">https://github.com/termux/termux-app/wiki/RUN_COMMAND-Intent</string>
+    <string name="url_kofi">https://ko-fi.com/P5P21ZQGK2</string>
+</resources>

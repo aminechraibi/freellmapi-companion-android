@@ -1,11 +1,97 @@
-<div align="center">
+# FreeLLMAPI Companion for Android
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+An open-source, minimalist native Android app that manages an existing [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) server running inside [Termux](https://termux.dev/) — with real status checks, local and LAN gateway controls, diagnostics, and customizable Jetpack Glance home-screen widgets.
 
-  <h1>Built with AI Studio</h2>
+> **Unofficial companion app:** This project is not affiliated with, endorsed by, or maintained by the FreeLLMAPI or Termux maintainers.
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+**Keywords:** FreeLLMAPI Android, Termux server manager, Android LLM gateway, Android AI API proxy, Termux custom widgets, OpenAI-compatible API on Android.
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Features
 
-</div>
+- **Termux Server Manager (no root, no embedded Node.js):** Uses the official Termux `RUN_COMMAND` Intent API to manage a dedicated `tmux` session.
+- **Explicit Lifecycle State Machine:** Tracks `Unknown`, `Checking`, `Starting`, `Running`, `Partially Available`, `Stopping`, `Stopped`, `Error`, `Permission Required`, `Termux Unavailable`, and `Not Installed`.
+- **Real Endpoint Verification:** Probes both the Dashboard (`http://localhost:5173`) and OpenAI-compatible API (`http://localhost:3001/v1/models`) and distinguishes connectivity, `401/403` auth requirements, and `5xx` provider issues.
+- **Local & LAN Modes:** Dynamically detects the active Wi-Fi IPv4 address (no hardcoded IPs) and requires explicit consent before enabling LAN access.
+- **Customizable Jetpack Glance Widgets:**
+  - Compact `2×1` (status indicator, Start/Stop toggle, tap status to refresh)
+  - Standard `4×2` (IP/API port, Start, Stop, Restart, Dashboard, last check)
+  - Extended `4×3` (separate Dashboard & API status, LAN badge, Copy API URL, Refresh)
+  - Individual `1×1` shortcuts (Start, Stop, Restart, Dashboard, Status)
+  - System/Light/Dark themes, Material You dynamic colors, 5 accent presets, opacity, corner radius, density, and visibility toggles.
+- **11-Step Setup Wizard:** Validates Termux, `RUN_COMMAND` permission, `allow-external-apps=true`, Node.js, npm, Git, tmux, FreeLLMAPI directory, `node_modules`, scripts, and connectivity — reusing your existing installation without overwriting data.
+- **Optional Upstream Update Manager:** Checks Git status & upstream GitHub commits only when requested, blocks updates when local modifications exist, stops the server first, runs `git pull --ff-only`, and installs dependencies only when lock/package files change.
+- **Redacted 500 KB Diagnostics:** Automatically strips API keys/tokens/passwords, deduplicates repeated errors, rotates oldest entries at 500 KB, and fetches bounded `tmux` output on demand.
+- **Battery-Friendly by Design:** No permanent foreground service, no aggressive polling, manual/event-driven refresh by default, optional WorkManager periodic refresh (15 min minimum).
+
+## Architecture
+
+- **UI:** Kotlin, Jetpack Compose, Material 3, adaptive `NavigationBar` / `NavigationRail`
+- **Widgets:** Jetpack Glance (`AppWidgetProvider` + `ActionCallback`s + instant `WidgetStateStore`)
+- **State & Persistence:** MVVM (`MainViewModel` + `StateFlow`), `ServerRepository` with `Mutex` serialization, Jetpack DataStore
+- **Integration & Networking:** `RealTermuxGateway` (`com.termux.RUN_COMMAND` + explicit non-exported `TermuxResultReceiver`), lightweight OkHttp client restricted to loopback/private LAN hosts for cleartext HTTP, dynamic `ConnectivityManager` IP observer
+
+## Required Termux Setup
+
+1. Install **Termux** from F-Droid or GitHub Releases (not Play Store).
+2. Inside Termux, allow external command execution:
+   ```sh
+   mkdir -p ~/.termux
+   echo "allow-external-apps=true" >> ~/.termux/termux.properties
+   termux-reload-settings
+   ```
+3. Ensure dependencies exist:
+   ```sh
+   pkg update && pkg install -y nodejs-lts git tmux
+   ```
+4. If you don't already have FreeLLMAPI installed:
+   ```sh
+   git clone https://github.com/tashfeenahmed/freellmapi ~/freellmapi
+   cd ~/freellmapi && npm install
+   ```
+5. Open **FreeLLMAPI Companion**, grant the **RUN_COMMAND** permission when prompted, and run the Setup Wizard.
+
+## Permissions
+
+| Permission | Purpose |
+| --- | --- |
+| `INTERNET` | Local/LAN HTTP health checks and user-requested upstream update checks |
+| `ACCESS_NETWORK_STATE` | Detecting active Wi-Fi/Ethernet IPv4 address changes |
+| `com.termux.permission.RUN_COMMAND` | Controlling FreeLLMAPI through Termux's official service |
+
+Zero storage, location, overlay, notification listener, or `QUERY_ALL_PACKAGES` permissions are requested.
+
+## LAN Security
+
+Enabling LAN mode runs your configured LAN startup command (default `npm run dev:lan`). Because local FreeLLMAPI instances may not enforce authentication by default, **only enable LAN mode on trusted private Wi-Fi networks**. The app never configures router port forwarding, public tunnels, or remote exposure.
+
+## Troubleshooting
+
+- **Permission Required / Timeout:** Confirm `allow-external-apps=true` in `~/.termux/termux.properties`, run `termux-reload-settings`, and grant the permission in Android App Info.
+- **Samsung One UI background kills:** Set both **Termux** and **FreeLLMAPI Companion** to **Unrestricted** battery usage.
+- **Widgets not pinning automatically:** Long-press your home screen → **Widgets** → **FreeLLMAPI Companion**.
+
+## Limitations
+
+- Requires Termux installed from a compatible source (F-Droid / GitHub).
+- Android WorkManager enforces a 15-minute minimum for periodic background checks; second-by-second live polling is intentionally not used to protect battery life.
+- Automatic idle shutdown is disabled by default because upstream FreeLLMAPI does not expose a guaranteed active-stream telemetry endpoint across all versions.
+- Local cleartext HTTP is limited at runtime to loopback and RFC-1918 private LAN addresses.
+
+## Automated Releases
+
+See `.github/workflows/release.yml`. To publish signed APKs on version bumps, add these repository secrets:
+- `ANDROID_KEYSTORE_BASE64`
+- `ANDROID_KEYSTORE_PASSWORD`
+- `ANDROID_KEY_ALIAS`
+- `ANDROID_KEY_PASSWORD`
+
+## Support
+
+Found this useful? A coffee goes a long way.  
+https://ko-fi.com/P5P21ZQGK2
+
+If this companion helps your mobile AI workflow, please consider starring the repository!
+
+## License
+
+Licensed under the [MIT License](LICENSE). Credits to [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) and [Termux](https://github.com/termux/termux-app).
